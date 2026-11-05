@@ -23,6 +23,7 @@ jest.mock('../../src/lib/preflight', () => ({
 }));
 
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { hostname, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { DEFAULT_FACTORY_CONFIG, resolveFactoryPaths, type Config, type FactoryConfig, type FactoryPaths } from '../../src/lib/config.js';
@@ -41,7 +42,8 @@ import { appendIdea, ensureInboxFile, readInbox, updateIdea } from '../../src/li
 import { answerQuestion, askQuestion, markQuestion, readQuestions, type FactoryQuestion } from '../../src/lib/factory-questions.js';
 import type { ShipPr } from '../../src/lib/factory-ship.js';
 import type { WorkerExit, WorkerHandle } from '../../src/lib/factory-workers.js';
-import { acquireLease, listLeases, readLease } from '../../src/lib/lease.js';
+import { acquireLease, leasePath, listLeases, readLease, releaseLease } from '../../src/lib/lease.js';
+import { acquireSessionLock, releaseSessionLock } from '../../src/lib/session-lock.js';
 import type { Issue } from '../../src/lib/github.js';
 import { ingestFeedback } from '../../src/lib/feedback.js';
 import { commentIssue, labelIssue } from '../../src/lib/github.js';
@@ -159,6 +161,12 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship'>> & { pm?: P
       }
     }),
     pollReady: jest.fn((): Issue[] => []),
+    pollInProgress: jest.fn((): Issue[] => []),
+    reconcileEligible: jest.fn(() => true),
+    sessionLockAlive: jest.fn(() => false),
+    inspectCommits: jest.fn(() => ({ status: 'safe' })),
+    reconcileComment: jest.fn(() => true),
+    reconcileRelabel: jest.fn(() => true),
     isIssueClosed: jest.fn(() => true),
     getEpicChildren: jest.fn((): number[] => []),
     spawnDeveloper: jest.fn((req: { issue: number }) => {
@@ -217,6 +225,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -1261,5 +1270,291 @@ describe('default actions', () => {
     const config = { repo: 'o/r', labelReady: 'ready', factory: DEFAULT_FACTORY_CONFIG } as unknown as Config;
     const actions = createDefaultFactoryActions(config, { paths: resolveFactoryPaths(config), baseBranch: 'master', shipMerge: false, dryRun: false });
     expect(actions.isIssueClosed(399)).toBe(true);
+  });
+});
+
+describe('runFactory — stranded issue reconciliation', () => {
+  const stranded = (n: number): Issue => ({ ...issue(n), labels: ['in-progress'] });
+  const events = (h: Harness) => readFileSync(h.paths.eventsPath, 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
+
+  it('recovers before first dispatch and again on ticks 10 and 20', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockReturnValue([stranded(5)]);
+    let ready = false;
+    h.actions.reconcileRelabel.mockImplementation(() => { ready = true; return true; });
+    h.actions.pollReady.mockImplementation(() => ready ? [issue(5)] : []);
+    h.actions.spawnDeveloper.mockImplementation((req: { issue: number }) => {
+      ready = false;
+      const worker = fakeWorker('recovered', 'developer', { issue: req.issue });
+      h.devs.push(worker);
+      worker.finish(successResult(req.issue));
+      return worker.handle;
+    });
+    await h.run({ maxTicks: 20 });
+    expect(h.actions.pollInProgress).toHaveBeenCalledTimes(3);
+    expect(events(h).filter((e) => e.type === 'issues.reconciled').map((e) => e.tick)).toEqual([0, 10, 20]);
+    expect(h.actions.reconcileRelabel.mock.invocationCallOrder[0]).toBeLessThan(h.actions.spawnDeveloper.mock.invocationCallOrder[0]);
+    expect(h.actions.prepare.mock.invocationCallOrder[0]).toBeLessThan(h.actions.pollInProgress.mock.invocationCallOrder[0]);
+    expect(h.actions.reconcileRelabel).toHaveBeenCalledWith(5, 'ready');
+  });
+
+  it('reclaims a stale lease in the configured directory while keeping a live lease and session', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    const stale = acquireLease(h.paths.leasesDir, 'issue-2', { owner: 'crashed', now: new Date(T0 - 7_200_000), ttlSeconds: 1 })!;
+    const live = acquireLease(h.paths.leasesDir, 'issue-1', { owner: 'alive', now: new Date(T0) })!;
+    h.actions.pollInProgress.mockReturnValue([stranded(1), stranded(2), stranded(3), stranded(4)]);
+    h.actions.sessionLockAlive.mockImplementation((n: number) => n === 4);
+    h.actions.reconcileRelabel.mockImplementation((n: number) => {
+      expect(readLease(h.paths.leasesDir, `issue-${n}`)?.owner).toBe('factory-reconcile');
+      return true;
+    });
+    await h.run({ maxTicks: 1 });
+    expect(h.actions.reconcileRelabel.mock.calls).toEqual([[2, 'ready'], [3, 'ready']]);
+    expect(readLease(h.paths.leasesDir, 'issue-2')).toBeNull();
+    expect(readLease(h.paths.leasesDir, 'issue-1')?.token).toBe(live.token);
+    expect(releaseLease(stale)).toBe(false);
+  });
+
+  it('does not reclaim malformed leases or issues already awaiting human input', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    mkdirSync(h.paths.leasesDir, { recursive: true });
+    writeFileSync(leasePath(h.paths.leasesDir, 'issue-1'), 'broken');
+    h.actions.pollInProgress.mockReturnValue([stranded(1), { ...stranded(2), labels: ['in-progress', 'needs-human-input'] }, stranded(3)]);
+    askQuestion(h.paths.questionsPath, { role: 'developer', key: 'dev:3:waiting', issue: 3, question: 'q', context: '' });
+    await h.run({ maxTicks: 1 });
+    expect(h.actions.reconcileRelabel).not.toHaveBeenCalled();
+    expect(readFileSync(leasePath(h.paths.leasesDir, 'issue-1'), 'utf-8')).toBe('broken');
+  });
+
+  it('excludes active workers even if their issue lease was lost', async () => {
+    const h = harness({ developers: 1, pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollReady.mockReturnValueOnce([issue(5)]).mockReturnValue([]);
+    h.actions.pollInProgress.mockReturnValueOnce([]).mockReturnValue([stranded(5)]);
+    h.onTick((n) => {
+      if (n === 9) rmSync(leasePath(h.paths.leasesDir, 'issue-5'), { force: true });
+      if (n === 10) h.devs[0].finish(successResult(5));
+    });
+    await h.run({ maxTicks: 11 });
+    expect(h.actions.inspectCommits).not.toHaveBeenCalled();
+  });
+
+  it('asks once for preserved commits and retries a failed needs-human-input label update', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockReturnValue([stranded(5)]);
+    h.actions.inspectCommits.mockReturnValueOnce({ status: 'has-commits', worktrees: [{ branch: 'session/issue-5-x', path: '/work/issue-5' }] }).mockReturnValue({ status: 'safe' });
+    h.actions.reconcileRelabel.mockReturnValueOnce(false).mockReturnValue(true);
+    await h.run({ maxTicks: 10 });
+    expect(h.questions().map((q) => q.key)).toEqual(['reconcile:5:has-commits']);
+    expect(h.actions.reconcileComment).not.toHaveBeenCalled();
+    expect(h.actions.reconcileRelabel.mock.calls).toEqual([[5, 'needs-human-input'], [5, 'needs-human-input']]);
+    expect(h.state().counts.questionsAsked).toBe(1);
+    expect(h.questions()[0].context).toContain('/work/issue-5');
+    expect(listLeases(h.paths.leasesDir)).toEqual([]);
+  });
+
+  it('continues after a poll or individual mutation failure', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockImplementationOnce(() => { throw new Error('GitHub unavailable'); }).mockReturnValue([stranded(2), stranded(3)]);
+    h.actions.reconcileComment.mockReturnValueOnce(false).mockReturnValue(true);
+    await h.run({ maxTicks: 10 });
+    expect(events(h).some((e) => e.type === 'issues.reconcile-failed')).toBe(true);
+    expect(h.actions.reconcileRelabel.mock.calls).toEqual([[3, 'ready']]);
+    expect(listLeases(h.paths.leasesDir)).toEqual([]);
+  });
+
+  it('never reconciles or recovers inbox entries during dry-run', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockReturnValue([stranded(2)]);
+    await h.run({ dryRun: true });
+    expect(h.actions.pollInProgress).not.toHaveBeenCalled();
+    expect(h.actions.reconcileRelabel).not.toHaveBeenCalled();
+    expect(existsSync(h.paths.stateDir)).toBe(false);
+  });
+
+  it('does not declare idle until a failed recovery poll has been retried', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockImplementationOnce(() => { throw new Error('rate limited'); }).mockReturnValue([]);
+    const summary = await h.run({ untilIdle: true });
+    expect(summary.status).toBe('idle');
+    expect(summary.ticks).toBe(10);
+  });
+});
+
+describe('reconciliation default actions', () => {
+  const mockGh = ghExec as jest.Mock;
+  function defaults(): FactoryActions {
+    jest.spyOn(process, 'cwd').mockReturnValue(root);
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    mkdirSync(h.paths.stateDir, { recursive: true });
+    return createDefaultFactoryActions(h.config, { paths: h.paths, baseBranch: 'master', shipMerge: false, dryRun: false });
+  }
+  function session(slug: string, issueNumber = 5, manifest = true): string {
+    const dir = join(root, '.alpha-loop', 'sessions', 'session', slug);
+    mkdirSync(dir, { recursive: true });
+    if (manifest) writeFileSync(join(dir, 'session.json'), JSON.stringify({
+      version: 1, sessionId: slug, name: `session/${slug}`, branch: `session/${slug}`,
+      status: 'running', stage: 'implement', issueNumber, issueNumbers: [issueNumber], issues: [],
+    }));
+    return dir;
+  }
+  const ok = (data: unknown) => ({ exitCode: 0, stdout: JSON.stringify(data), stderr: '' });
+
+  beforeEach(() => { mockGh.mockReset(); });
+
+  it('strictly polls every open in-progress page and excludes PRs', () => {
+    const actions = defaults();
+    mockGh.mockReturnValueOnce(ok([[{ number: 5, title: 'old', labels: [{ name: 'in-progress' }] }], [{ number: 6, title: 'later', labels: [] }, { number: 7, labels: [], pull_request: {} }]]));
+    expect(actions.pollInProgress().map((i) => i.number)).toEqual([5, 6]);
+    expect(mockGh.mock.calls[0][0]).toContain('--paginate --slurp');
+    expect(mockGh.mock.calls[0][0]).toContain('state=open');
+    mockGh.mockReturnValueOnce({ exitCode: 1, stdout: '', stderr: 'rate limited' });
+    expect(() => actions.pollInProgress()).toThrow('rate limited');
+    mockGh.mockReturnValueOnce(ok({ unexpected: true }));
+    expect(() => actions.pollInProgress()).toThrow();
+  });
+
+  it.each([
+    ['CLOSED', ['in-progress'], false], ['OPEN', ['ready'], false],
+    ['OPEN', ['in-progress', 'needs-human-input'], false], ['OPEN', ['in-progress'], true],
+  ])('rechecks issue eligibility for %s %s', (state, labels, expected) => {
+    const actions = defaults();
+    mockGh.mockReturnValue(ok({ state, labels: (labels as string[]).map((name) => ({ name })) }));
+    expect(actions.reconcileEligible(5)).toBe(expected);
+  });
+
+  it('checks older matching manifests as well as deterministic sessions without manifests', () => {
+    const actions = defaults();
+    const old = session('old-milestone');
+    session('issue-5-new');
+    const lock = acquireSessionLock(old, 'session/old-milestone');
+    expect(actions.sessionLockAlive(5)).toBe(true);
+    releaseSessionLock(lock);
+    const incomplete = session('issue-5-before-manifest', 5, false);
+    const earlyLock = acquireSessionLock(incomplete, 'session/issue-5-before-manifest');
+    expect(actions.sessionLockAlive(5)).toBe(true);
+    releaseSessionLock(earlyLock);
+    expect(actions.sessionLockAlive(5)).toBe(false);
+  });
+
+  it('defers malformed manifests, malformed locks and foreign host locks', () => {
+    const actions = defaults();
+    const dir = session('issue-5-x');
+    writeFileSync(join(dir, 'session.lock'), 'invalid');
+    expect(actions.sessionLockAlive(5)).toBeNull();
+    writeFileSync(join(dir, 'session.lock'), JSON.stringify({ version: 1, pid: 1, hostname: 'another-host' }));
+    expect(actions.sessionLockAlive(5)).not.toBe(false);
+    rmSync(join(dir, 'session.lock'));
+    writeFileSync(join(dir, 'session.json'), 'invalid');
+    expect(actions.sessionLockAlive(5)).toBeNull();
+    expect(actions.inspectCommits(5).status).toBe('unknown');
+  });
+
+  it('recognizes a stale session lock without removing it', () => {
+    const actions = defaults();
+    const dir = session('issue-5-x');
+    const lock = acquireSessionLock(dir, 'session/issue-5-x');
+    writeFileSync(lock.path, JSON.stringify({ ...lock.payload, pid: 4_194_400 }));
+    expect(actions.sessionLockAlive(5)).toBe(false);
+    expect(existsSync(lock.path)).toBe(true);
+  });
+
+  it('deduplicates recovery comments across pages and throws on failed mutations', () => {
+    const actions = defaults();
+    mockGh.mockReturnValueOnce(ok([[], [{ body: '<!-- factory:reconcile=5 -->' }]]));
+    expect(actions.reconcileComment(5, 'recover', 'factory:reconcile=5')).toBe(true);
+    expect(mockGh).toHaveBeenCalledTimes(1);
+    mockGh.mockReturnValueOnce(ok([[]])).mockReturnValueOnce({ exitCode: 1, stdout: '', stderr: 'comment failed' });
+    expect(() => actions.reconcileComment(5, 'recover', 'factory:reconcile=5')).toThrow('comment failed');
+    expect(readdirSync(join(root, 'factory'))).toEqual([]);
+    mockGh.mockReturnValueOnce({ exitCode: 1, stdout: '', stderr: 'labels failed' });
+    expect(() => actions.reconcileRelabel(5, 'ready')).toThrow('labels failed');
+  });
+
+  it('uses the configured ready label and removes only recovery state labels', () => {
+    jest.spyOn(process, 'cwd').mockReturnValue(root);
+    const h = harness();
+    h.config.labelReady = 'queued';
+    const actions = createDefaultFactoryActions(h.config, { paths: h.paths, baseBranch: 'master', shipMerge: false, dryRun: false });
+    mockGh.mockReturnValue(ok({}));
+    actions.reconcileRelabel(5, 'ready');
+    actions.reconcileRelabel(6, 'needs-human-input');
+    expect(mockGh.mock.calls[0]).toEqual(["gh issue edit 5 --repo 'o/r' --add-label 'queued' --remove-label in-progress", { cwd: root }, true]);
+    expect(mockGh.mock.calls[1][0]).toContain("--remove-label in-progress --remove-label 'queued'");
+  });
+
+  function git(...args: string[]): string {
+    return execFileSync('git', args, { cwd: root, encoding: 'utf-8', env: {
+      ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Factory Test', GIT_AUTHOR_EMAIL: 'factory@example.test',
+      GIT_COMMITTER_NAME: 'Factory Test', GIT_COMMITTER_EMAIL: 'factory@example.test',
+    }, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  }
+  function repo(): { actions: FactoryActions; branch: string; path: string } {
+    const actions = defaults();
+    git('init', '-b', 'master');
+    git('commit', '--allow-empty', '-m', 'base');
+    git('update-ref', 'refs/remotes/origin/master', 'HEAD');
+    const branch = 'session/issue-5-x';
+    const path = join(root, '.worktrees', 'session-issue-5-x');
+    git('worktree', 'add', '-b', branch, path);
+    session('issue-5-x');
+    return { actions, branch, path };
+  }
+
+  it('distinguishes unpushed commits from commits already pushed on the session branch', () => {
+    const { actions, branch, path } = repo();
+    git('-C', path, 'commit', '--allow-empty', '-m', 'work');
+    expect(actions.inspectCommits(5)).toEqual({ status: 'has-commits', worktrees: [{ branch, path }] });
+    git('update-ref', `refs/remotes/origin/${branch}`, branch);
+    expect(actions.inspectCommits(5)).toEqual({ status: 'safe' });
+    git('-C', path, 'commit', '--allow-empty', '-m', 'more work');
+    expect(actions.inspectCommits(5).status).toBe('has-commits');
+    git('update-ref', 'refs/remotes/origin/master', branch);
+    // A matching published branch takes precedence over unrelated remote refs.
+    expect(actions.inspectCommits(5).status).toBe('has-commits');
+  });
+
+  it('accepts an unpublished branch only when its commits are on known remote refs', () => {
+    const { actions, path, branch } = repo();
+    expect(actions.inspectCommits(5)).toEqual({ status: 'safe' });
+    git('-C', path, 'commit', '--allow-empty', '-m', 'unpublished');
+    expect(actions.inspectCommits(5).status).toBe('has-commits');
+    git('update-ref', 'refs/remotes/origin/other', branch);
+    expect(actions.inspectCommits(5)).toEqual({ status: 'safe' });
+  });
+
+  it('uses a matching upstream, even when another remote has a newer copy of the branch', () => {
+    const { actions, branch, path } = repo();
+    git('remote', 'add', 'origin', 'https://example.invalid/repo.git');
+    git('update-ref', `refs/remotes/origin/${branch}`, branch);
+    git('-C', path, 'branch', '--set-upstream-to', `origin/${branch}`);
+    git('-C', path, 'commit', '--allow-empty', '-m', 'not pushed upstream');
+    git('update-ref', `refs/remotes/backup/${branch}`, branch);
+    expect(actions.inspectCommits(5).status).toBe('has-commits');
+    git('update-ref', `refs/remotes/origin/${branch}`, branch);
+    expect(actions.inspectCommits(5).status).toBe('safe');
+  });
+
+  it('finds unpushed work created before a session manifest could be completed', () => {
+    const { actions, branch, path } = repo();
+    git('-C', path, 'commit', '--allow-empty', '-m', 'early work');
+    rmSync(join(root, '.alpha-loop', 'sessions', 'session', 'issue-5-x', 'session.json'));
+    expect(actions.inspectCommits(5)).toEqual({ status: 'has-commits', worktrees: [{ branch, path }] });
+  });
+
+  it('defers missing remote evidence and worktrees that cannot be inspected', () => {
+    const { actions, path } = repo();
+    git('update-ref', '-d', 'refs/remotes/origin/master');
+    expect(actions.inspectCommits(5).status).toBe('unknown');
+    git('update-ref', 'refs/remotes/origin/master', 'master');
+    rmSync(join(path, '.git'));
+    expect(actions.inspectCommits(5).status).toBe('unknown');
+  });
+
+  it('checks a preserved branch even if its worktree has disappeared', () => {
+    const { actions, branch, path } = repo();
+    git('-C', path, 'commit', '--allow-empty', '-m', 'saved work');
+    git('worktree', 'remove', path);
+    expect(actions.inspectCommits(5)).toEqual({ status: 'has-commits', worktrees: [{ branch, path }] });
   });
 });

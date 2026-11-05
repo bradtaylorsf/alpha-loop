@@ -15,9 +15,9 @@
  * whole loop with fakes, an injected clock, and an instant abortable sleep.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   getFactoryConfig,
   resolveFactoryPaths,
@@ -28,6 +28,7 @@ import {
 } from './config.js';
 import { ensureInboxFile, nextPendingIdeas, readInbox, recoverTakenIdeas, updateIdea, type InboxIdea } from './factory-inbox.js';
 import { planDispatch, extractTouches, type DispatchCandidate, type DispatchPlan, type DispatchSkip } from './factory-planner.js';
+import { applyReconcile, findStrandedIssues, type CommitInspection, type ReconcileActions } from './factory-reconcile.js';
 import {
   answeredQuestions,
   askQuestion,
@@ -52,10 +53,12 @@ import {
 import { parseSubIssues } from './epics.js';
 import { ingestFeedback } from './feedback.js';
 import { closeIssue, commentIssue, getIssueWithComments, labelIssue, pollIssues, type Issue } from './github.js';
-import { acquireLease, defaultPidAlive, isLeaseStale, listLeases, readLease, refreshLease, releaseLease, type LeaseHandle } from './lease.js';
+import { acquireLease, defaultPidAlive, isLeaseStale, leasePath, listLeases, readLease, refreshLease, releaseLease, type LeaseHandle } from './lease.js';
 import { log } from './logger.js';
 import { runPreflight } from './preflight.js';
 import { ghExec } from './rate-limit.js';
+import { loadSessionManifest } from './session.js';
+import { exec, shellQuote } from './shell.js';
 import type { IssueExecutionResult } from '../commands/run.js';
 
 // ── Public types ─────────────────────────────────────────────────────────────
@@ -88,6 +91,12 @@ export type FactoryActions = {
   /** Resolve after `ms`, or as soon as `signal` aborts. Must never reject. */
   sleep(ms: number, signal: AbortSignal): Promise<void>;
   pollReady(): Issue[];
+  pollInProgress(): Issue[];
+  reconcileEligible(issue: number): boolean;
+  sessionLockAlive(issue: number): boolean | null;
+  inspectCommits(issue: number): CommitInspection;
+  reconcileComment: ReconcileActions['comment'];
+  reconcileRelabel: ReconcileActions['relabel'];
   isIssueClosed(n: number): boolean | null;
   getEpicChildren(epic: number): number[];
   spawnDeveloper(req: DeveloperSpawnRequest): WorkerHandle;
@@ -283,16 +292,169 @@ function shipPolicyFor(factory: FactoryConfig, shipMerge: boolean): ShipPolicy {
   return { ...factory.ship, headPrefixes: [...factory.ship.headPrefixes], merge: shipMerge };
 }
 
+/** Missing is safe; unreadable is not. Do not collapse permission errors into absence. */
+function optionalFile(path: string): string | null {
+  try { return readFileSync(path, 'utf-8'); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function optionalEntries(path: string) {
+  try { return readdirSync(path, { withFileTypes: true }); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
+type RecoveryWorktree = { path: string; branch: string; recorded: boolean };
+
+/** Inspect all matching sessions, including deterministic dirs created before session.json. */
+function recoverySessions(root: string, issue: number): { dirs: string[]; worktrees: RecoveryWorktree[] } {
+  const dirs: string[] = [];
+  const worktrees: RecoveryWorktree[] = [];
+  const add = (path: string, branch: string, recorded: boolean): void => {
+    const absolute = resolve(root, path);
+    if (!worktrees.some((w) => w.path === absolute && w.branch === branch)) {
+      worktrees.push({ path: absolute, branch, recorded });
+    }
+  };
+  const sessionsRoot = join(root, '.alpha-loop', 'sessions');
+  for (const group of optionalEntries(sessionsRoot)) {
+    if (!group.isDirectory()) continue;
+    const groupDir = join(sessionsRoot, group.name);
+    for (const entry of optionalEntries(groupDir)) {
+      if (!entry.isDirectory()) continue;
+      const dir = join(groupDir, entry.name);
+      const manifestPath = join(dir, 'session.json');
+      const raw = optionalFile(manifestPath);
+      const manifest = raw === null ? null : loadSessionManifest(manifestPath);
+      if (raw !== null && !manifest) throw new Error(`unreadable session manifest: ${manifestPath}`);
+      const deterministic = group.name === 'session' && (entry.name === `issue-${issue}` || entry.name.startsWith(`issue-${issue}-`));
+      const matches = manifest && (manifest.issueNumber === issue || manifest.currentIssue?.issueNum === issue
+        || manifest.issueNumbers?.includes(issue) || manifest.issues?.some((i) => i.issueNum === issue));
+      if (!deterministic && !matches) continue;
+      dirs.push(dir);
+      const branch = manifest?.branch ?? `session/${entry.name}`;
+      add(manifest?.worktree?.path ?? join(root, '.worktrees', `session-${entry.name}`), branch, !!manifest?.worktree);
+      for (const item of manifest?.issues ?? []) {
+        if (item.issueNum === issue && item.worktreePath) add(item.worktreePath, item.branch ?? `agent/issue-${issue}`, true);
+      }
+    }
+  }
+  // Also protect worktrees left before the manifest recorded their location.
+  for (const entry of optionalEntries(join(root, '.worktrees'))) {
+    if (entry.name === `issue-${issue}`) add(join(root, '.worktrees', entry.name), `agent/issue-${issue}`, true);
+    if (entry.name === `session-issue-${issue}` || entry.name.startsWith(`session-issue-${issue}-`)) {
+      add(join(root, '.worktrees', entry.name), `session/${entry.name.slice('session-'.length)}`, true);
+    }
+  }
+  return { dirs, worktrees };
+}
+
+function recoverySessionLockAlive(root: string, issue: number): boolean | null {
+  try {
+    for (const dir of recoverySessions(root, issue).dirs) {
+      const raw = optionalFile(join(dir, 'session.lock'));
+      if (raw === null) continue;
+      const lock = JSON.parse(raw) as { version?: number; pid?: number; hostname?: string; token?: string; sessionName?: string; startedAt?: string };
+      if (lock.version !== 1 || !Number.isInteger(lock.pid) || lock.pid! <= 0 || !lock.hostname
+        || !lock.token || !lock.sessionName || !lock.startedAt) return null;
+      if (lock.hostname !== hostname() || defaultPidAlive(lock.pid!)) return true;
+    }
+    return false;
+  } catch { return null; }
+}
+
+function inspectRecoveryCommits(root: string, issue: number): CommitInspection {
+  try {
+    const unpushed: Array<{ path: string; branch: string }> = [];
+    const git = (command: string, cwd: string): string => {
+      const result = exec(`git ${command}`, { cwd });
+      if (result.exitCode !== 0) throw new Error(result.stderr || `git ${command} failed`);
+      return result.stdout.trim();
+    };
+    for (const worktree of recoverySessions(root, issue).worktrees) {
+      let present = false;
+      try { present = statSync(worktree.path).isDirectory(); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      const cwd = present ? worktree.path : root;
+      if (present && realpathSync(git('rev-parse --show-toplevel', cwd)) !== realpathSync(cwd)) {
+        throw new Error(`not a worktree root: ${worktree.path}`);
+      }
+      const ref = `refs/heads/${worktree.branch}`;
+      const local = git(`for-each-ref --format='%(refname)' ${shellQuote(ref)}`, cwd).split('\n');
+      if (!present && !local.includes(ref)) {
+        if (worktree.recorded) throw new Error(`missing worktree and branch: ${worktree.path}`);
+        continue; // crash before branch/worktree creation
+      }
+      if (present && git('symbolic-ref --quiet --short HEAD', cwd) !== worktree.branch) {
+        throw new Error(`unexpected branch in ${worktree.path}`);
+      }
+      const head = present ? 'HEAD' : ref;
+      const remoteRefs = git("for-each-ref --format='%(refname)' refs/remotes", cwd).split('\n').filter(Boolean);
+      if (remoteRefs.length === 0) throw new Error(`no remote refs to compare in ${cwd}`);
+      const upstream = git(`for-each-ref --format='%(upstream) %(upstream:remoteref)' ${shellQuote(ref)}`, cwd).trim().split(' ');
+      const matching = upstream[1] === ref && remoteRefs.includes(upstream[0]) ? [upstream[0]]
+        : remoteRefs.filter((remote) => remote.replace(/^refs\/remotes\/[^/]+\//, '') === worktree.branch);
+      // An unpublished branch is safe only if every commit is already on a known remote ref.
+      const against = matching.length ? matching.map(shellQuote).join(' ') : '--remotes';
+      const count = git(`rev-list --count ${shellQuote(head)} --not ${against} --`, cwd);
+      if (!/^\d+$/.test(count)) throw new Error(`invalid commit count in ${cwd}`);
+      if (Number(count) > 0) unpushed.push({ path: worktree.path, branch: worktree.branch });
+    }
+    return unpushed.length ? { status: 'has-commits', worktrees: unpushed } : { status: 'safe' };
+  } catch (err) {
+    return { status: 'unknown', reason: `cannot inspect preserved work: ${errorMessage(err)}` };
+  }
+}
+
 export function createDefaultFactoryActions(
   config: Config,
   ctx: { paths: FactoryPaths; baseBranch: string; shipMerge: boolean; dryRun: boolean },
 ): FactoryActions {
   const factory = getFactoryConfig(config);
+  const root = process.cwd();
+  const repo = shellQuote(config.repo);
+  const checkedGh = (command: string, mutation = false): string => {
+    const result = ghExec(command, { cwd: root }, mutation);
+    if (result.exitCode !== 0) throw new Error(result.stderr || 'GitHub reconciliation request failed');
+    return result.stdout;
+  };
   return {
     now: () => new Date(),
     sleep: abortableSleep,
     // Strict: a gh failure must throw, not look like "nothing is ready".
     pollReady: () => pollIssues(config.repo, config.labelReady, 100, { strict: true }),
+    pollInProgress: () => {
+      // Paginate so a full first page of live workers cannot hide stranded issues.
+      const pages = JSON.parse(checkedGh(`gh api --method GET ${shellQuote(`repos/${config.repo}/issues`)} -f state=open -f labels=in-progress -f per_page=100 --paginate --slurp`)) as Array<Array<{ number: number; title: string; body?: string; labels: Array<{ name: string }>; pull_request?: unknown }>>;
+      return pages.flat().filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, body: i.body ?? '', labels: i.labels.map((l) => l.name) }));
+    },
+    reconcileEligible: (issue) => {
+      const current = JSON.parse(checkedGh(`gh issue view ${issue} --repo ${repo} --json state,labels`)) as { state: string; labels: Array<{ name: string }> };
+      return current.state === 'OPEN' && current.labels.some((l) => l.name === 'in-progress')
+        && !current.labels.some((l) => l.name === NEEDS_HUMAN_LABEL);
+    },
+    sessionLockAlive: (issue) => recoverySessionLockAlive(root, issue),
+    inspectCommits: (issue) => inspectRecoveryCommits(root, issue),
+    reconcileComment: (issue, body, marker) => {
+      const pages = JSON.parse(checkedGh(`gh api ${shellQuote(`repos/${config.repo}/issues/${issue}/comments`)} --paginate --slurp`)) as Array<Array<{ body: string }>>;
+      if (pages.flat().some((comment) => comment.body.includes(`<!-- ${marker} -->`))) return true;
+      const bodyFile = join(ctx.paths.stateDir, `reconcile-comment-${randomUUID()}.md`);
+      writeFileSync(bodyFile, body);
+      try {
+        checkedGh(`gh issue comment ${issue} --repo ${repo} --body-file ${shellQuote(bodyFile)}`, true);
+        return true;
+      } finally { rmSync(bodyFile, { force: true }); }
+    },
+    reconcileRelabel: (issue, target) => {
+      const label = target === 'ready' ? config.labelReady || 'ready' : target;
+      const removeReady = target === NEEDS_HUMAN_LABEL ? ` --remove-label ${shellQuote(config.labelReady || 'ready')}` : '';
+      checkedGh(`gh issue edit ${issue} --repo ${repo} --add-label ${shellQuote(label)} --remove-label in-progress${removeReady}`, true);
+      return true;
+    },
     isIssueClosed: (n) => issueStateClosed(config.repo, n),
     getEpicChildren: (epic) => {
       const epicIssue = getIssueWithComments(config.repo, epic);
@@ -749,6 +911,7 @@ async function superviseFactory(
   const mergedIssues = new Set(memory.mergedIssues);
   let lastPlan: FactoryState['lastPlan'] = { dispatched: [], skipped: [] };
   let lastDispatchDegraded = false;
+  let lastReconcileDegraded = false;
   let shipState: FactoryState['ship'] = { lastRunAt: null, decisions: [] };
   let lastShipMs: number | null = null;
   let shipTriggered = false;
@@ -1128,6 +1291,69 @@ async function superviseFactory(
     }
   };
 
+  const reconcileIssues = (): void => {
+    if (stopRequested) return;
+    try {
+      const questions = readQuestions(paths.questionsPath);
+      const inProgress = actions.pollInProgress().filter((issue) =>
+        !devWorkers.has(issue.number) && !failedThisRun.has(issue.number)
+        && issue.labels.includes('in-progress') && !issue.labels.includes(NEEDS_HUMAN_LABEL)
+        && !questions.some((q) => q.issue === issue.number && (q.status === 'open' || q.status === 'answered')
+          // Finish a partially applied reconciliation question after a failed label update.
+          && !(q.status === 'open' && q.key === `reconcile:${issue.number}:has-commits`)),
+      ).map((issue) => issue.number);
+      const leaseAlive = (issue: number): boolean => {
+        try {
+          const key = `issue-${issue}`;
+          const raw = optionalFile(leasePath(paths.leasesDir, key));
+          if (raw === null) return false;
+          const lease = readLease(paths.leasesDir, key);
+          // Malformed/unreadable ownership is deferred, never treated as missing.
+          return !lease || lease.key !== key || !isLeaseStale(lease, { now: actions.now() });
+        } catch { return true; }
+      };
+      const locks = new Map(inProgress.map((issue) => [issue, actions.sessionLockAlive(issue)]));
+      const candidates = findStrandedIssues({
+        inProgress,
+        leases: inProgress.map((issue) => ({ issue, alive: leaseAlive(issue) })),
+        sessionLockAlive: (issue) => locks.get(issue) ?? null,
+      });
+      const result = applyReconcile(candidates, {
+        eligible: (issue) => !stopRequested && !devWorkers.has(issue) && actions.reconcileEligible(issue),
+        claim: (issue) => {
+          if (leaseAlive(issue)) return null;
+          const claim = acquireLease(paths.leasesDir, `issue-${issue}`, {
+            owner: 'factory-reconcile', aliveOverridesTtl: true, now: actions.now(),
+          });
+          return claim ? {
+            owned: () => refreshLease(claim, { now: actions.now() }),
+            release: () => { releaseLease(claim); },
+          } : null;
+        },
+        sessionLockAlive: actions.sessionLockAlive,
+        inspectCommits: (issue) => {
+          // A previous pass already confirmed commits and persisted their details.
+          // Finish its label update without bypassing the unanswered question if
+          // the human has since pushed the branch. askQuestion keeps that context.
+          if (questions.some((q) => q.key === `reconcile:${issue}:has-commits` && q.status === 'open')) {
+            return { status: 'has-commits', worktrees: [] };
+          }
+          return actions.inspectCommits(issue);
+        },
+        comment: actions.reconcileComment,
+        relabel: actions.reconcileRelabel,
+        ask: (question) => ask(question) !== null,
+      });
+      lastReconcileDegraded = result.failed.length > 0;
+      record('issues.reconciled', { tick, ...result });
+      for (const failure of result.failed) log.warn(`Factory: recovery of #${failure.issue} failed (${failure.error})`);
+    } catch (err) {
+      lastReconcileDegraded = true;
+      record('issues.reconcile-failed', { tick, error: errorMessage(err) });
+      log.warn(`Factory: could not reconcile stranded issues (${errorMessage(err)})`);
+    }
+  };
+
   const enforceTimeouts = (): void => {
     const now = actions.now().getTime();
     const check = (w: { handle: Pick<WorkerHandle, 'id'> & { kill?: WorkerHandle['kill'] }; startedMs: number; exit?: WorkerExit; timedOut: boolean; termSentMs?: number; killSent: boolean }, limitMs: number, label: string): void => {
@@ -1470,7 +1696,7 @@ async function superviseFactory(
   const isIdle = (dispatchedThisTick: number): boolean => {
     if (workerCount() > 0 || dispatchedThisTick > 0) return false;
     // A failed poll or epic read means "nothing ready" is unverified.
-    if (lastDispatchDegraded) return false;
+    if (lastDispatchDegraded || lastReconcileDegraded) return false;
     if (run.pmEnabled && pendingIdeaCount(paths.inboxPath) > 0) return false;
     try {
       const unapplied = answeredQuestions(readQuestions(paths.questionsPath))
@@ -1579,6 +1805,7 @@ async function superviseFactory(
     }
     refreshSupervisor();
     recoverOrphanedIdeas();
+    reconcileIssues();
     writeState();
 
     while (!stopRequested) {
@@ -1590,6 +1817,7 @@ async function superviseFactory(
       recoverOrphanedIdeas();
       enforceTimeouts();
       applyAnswers();
+      if (tick % 10 === 0) reconcileIssues();
       let dispatchedThisTick = 0;
       if (status === 'running' && !stopRequested) {
         pmIntake();

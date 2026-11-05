@@ -80,6 +80,24 @@ and exit code 2.
 5. **Ship** every `ship.interval_seconds`, and right after any developer success.
 6. Write `state.json` and append to `events.jsonl`.
 
+### Recovery after a crash
+
+After acquiring the supervisor lease and preparing state, the factory checks for stranded work
+before its first dispatch, then again before dispatch on ticks 10, 20, and so on. Open `in-progress`
+issues with no live issue lease or matching session lock are commented on and moved back to the
+configured ready label. Stale leases in the configured state directory are reclaimed atomically;
+active workers and issues already awaiting human input are left alone.
+
+If a session worktree or preserved branch has unpushed commits, the factory preserves it and asks
+`reconcile:<N>:has-commits` in `questions.md`, including its branch, worktree path, and recovery
+guidance. The issue moves to `needs-human-input`. Inspect and push or resume that work before
+answering; applying the answer makes the issue ready again. Recovery questions and comments are
+deduplicated when a GitHub update must be retried. Unreadable ownership records or uncertain git
+comparisons defer recovery until a later pass, with recovery outcomes recorded in `events.jsonl`.
+
+Orphaned PM results are processed before stale `taken` inbox ideas are reset to pending, at startup
+and every tick. Active PM ideas stay taken. Dry runs perform none of these recovery writes.
+
 ### PM outcomes
 
 | PM result | Inbox | Question |
@@ -233,7 +251,6 @@ factory:
 
 - GitHub rate-limit accounting is still per process (#444).
 - A PR that falls behind the base branch waits; auto-update is #445.
-- Issues stranded `in-progress` by a crashed worker are not reclaimed automatically yet (#446).
 - There is no independent reviewer role or post-merge QA role yet (#450, #451).
 - On repos where the protected branch requires an approving review and the loop opens PRs under your
   own account, the shipper cannot merge into that branch without `ship.admin_merge`. It asks instead.
