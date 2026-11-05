@@ -44,6 +44,7 @@ import type { ShipPr } from '../../src/lib/factory-ship.js';
 import type { WorkerExit, WorkerHandle } from '../../src/lib/factory-workers.js';
 import { acquireLease, leasePath, listLeases, readLease, releaseLease } from '../../src/lib/lease.js';
 import { acquireSessionLock, releaseSessionLock } from '../../src/lib/session-lock.js';
+import { recordSessionWorktree } from '../../src/lib/session.js';
 import type { Issue } from '../../src/lib/github.js';
 import { ingestFeedback } from '../../src/lib/feedback.js';
 import { commentIssue, labelIssue } from '../../src/lib/github.js';
@@ -1378,6 +1379,44 @@ describe('runFactory — stranded issue reconciliation', () => {
     expect(summary.status).toBe('idle');
     expect(summary.ticks).toBe(10);
   });
+
+  it('retries an uncertain commit inspection before declaring idle', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockReturnValue([stranded(5)]);
+    h.actions.inspectCommits.mockReturnValueOnce({ status: 'unknown', reason: 'temporary git failure' })
+      .mockReturnValue({ status: 'safe' });
+    const summary = await h.run({ untilIdle: true, maxTicks: 11 });
+    expect(summary.status).toBe('idle');
+    expect(summary.ticks).toBe(10);
+    expect(h.actions.reconcileRelabel).toHaveBeenCalledWith(5, 'ready');
+  });
+
+  it('retries an unreadable session lock before declaring idle', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollInProgress.mockReturnValue([stranded(5)]);
+    h.actions.sessionLockAlive.mockReturnValueOnce(null).mockReturnValue(false);
+    const summary = await h.run({ untilIdle: true, maxTicks: 11 });
+    expect(summary.status).toBe('idle');
+    expect(summary.ticks).toBe(10);
+    expect(h.actions.reconcileRelabel).toHaveBeenCalledWith(5, 'ready');
+    expect(events(h).find((e) => e.type === 'issues.reconciled').skipped)
+      .toEqual([expect.objectContaining({ issue: 5, reason: expect.stringContaining('session lock') })]);
+  });
+
+  it('retries an unreadable lease before declaring idle', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    mkdirSync(h.paths.leasesDir, { recursive: true });
+    const path = leasePath(h.paths.leasesDir, 'issue-5');
+    writeFileSync(path, 'broken');
+    h.actions.pollInProgress.mockReturnValue([stranded(5)]);
+    h.onTick((n) => { if (n === 1) rmSync(path); });
+    const summary = await h.run({ untilIdle: true, maxTicks: 11 });
+    expect(summary.status).toBe('idle');
+    expect(summary.ticks).toBe(10);
+    expect(h.actions.reconcileRelabel).toHaveBeenCalledWith(5, 'ready');
+    expect(events(h).find((e) => e.type === 'issues.reconciled').skipped)
+      .toEqual([expect.objectContaining({ issue: 5, reason: expect.stringContaining('lease') })]);
+  });
 });
 
 describe('reconciliation default actions', () => {
@@ -1500,6 +1539,22 @@ describe('reconciliation default actions', () => {
     session('issue-5-x');
     return { actions, branch, path };
   }
+
+  it.each(['issue', 'session', 'neither'])('inspects real pipeline manifests with unpushed work in %s checkout', (unpushed) => {
+    const { actions, branch, path } = repo();
+    const issueBranch = 'agent/issue-5';
+    const issuePath = join(root, '.worktrees', 'issue-5');
+    git('worktree', 'add', '-b', issueBranch, issuePath);
+    const resultsDir = join(root, '.alpha-loop', 'sessions', 'session', 'issue-5-x');
+    expect(recordSessionWorktree({ resultsDir }, {
+      issueNum: 5, path: issuePath, branch: issueBranch, resumed: false,
+    })).not.toBeNull();
+    if (unpushed !== 'neither') git('-C', unpushed === 'issue' ? issuePath : path, 'commit', '--allow-empty', '-m', 'interrupted work');
+    expect(actions.inspectCommits(5)).toEqual(unpushed === 'neither' ? { status: 'safe' } : {
+      status: 'has-commits',
+      worktrees: [{ branch: unpushed === 'issue' ? issueBranch : branch, path: unpushed === 'issue' ? issuePath : path }],
+    });
+  });
 
   it('distinguishes unpushed commits from commits already pushed on the session branch', () => {
     const { actions, branch, path } = repo();

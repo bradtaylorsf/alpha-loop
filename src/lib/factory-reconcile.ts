@@ -36,7 +36,7 @@ export type ReconcileActions = {
 export type ReconcileResult = {
   recovered: number[];
   questioned: number[];
-  skipped: Array<{ issue: number; reason: string }>;
+  skipped: Array<{ issue: number; reason: string; retry?: boolean }>;
   failed: Array<{ issue: number; error: string }>;
 };
 
@@ -45,16 +45,20 @@ export function applyReconcile(issues: readonly number[], actions: ReconcileActi
   const result: ReconcileResult = { recovered: [], questioned: [], skipped: [], failed: [] };
   for (const issue of new Set(issues)) {
     let claim: ReturnType<ReconcileActions['claim']> = null;
-    const skip = (reason: string): void => { result.skipped.push({ issue, reason }); };
+    const skip = (reason: string, retry = false): void => { result.skipped.push({ issue, reason, ...(retry ? { retry } : {}) }); };
     try {
       if (!actions.eligible(issue)) { skip('no longer eligible'); continue; }
       claim = actions.claim(issue);
       if (!claim) { skip('lease held by another owner'); continue; }
-      const stillSafe = (): boolean => claim!.owned()
-        && actions.sessionLockAlive(issue) === false && actions.eligible(issue);
+      const stillSafe = (): boolean => {
+        if (!claim!.owned()) return false;
+        const alive = actions.sessionLockAlive(issue);
+        if (alive === null) throw new Error('cannot inspect session lock');
+        return !alive && actions.eligible(issue);
+      };
       if (!stillSafe()) { skip('ownership or eligibility changed'); continue; }
       const commits = actions.inspectCommits(issue);
-      if (commits.status === 'unknown') { skip(commits.reason); continue; }
+      if (commits.status === 'unknown') { skip(commits.reason, true); continue; }
       if (!stillSafe()) { skip('ownership or eligibility changed'); continue; }
       if (commits.status === 'has-commits') {
         if (!actions.ask({

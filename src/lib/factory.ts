@@ -336,7 +336,12 @@ function recoverySessions(root: string, issue: number): { dirs: string[]; worktr
       if (!deterministic && !matches) continue;
       dirs.push(dir);
       const branch = manifest?.branch ?? `session/${entry.name}`;
-      add(manifest?.worktree?.path ?? join(root, '.worktrees', `session-${entry.name}`), branch, !!manifest?.worktree);
+      // The pipeline records its issue checkout here, which can have a
+      // different branch from the separate session checkout.
+      if (manifest?.worktree) add(manifest.worktree.path, manifest.worktree.branch, true);
+      if (!manifest?.worktree || manifest.worktree.branch !== branch) {
+        add(join(root, '.worktrees', `session-${entry.name}`), branch, false);
+      }
       for (const item of manifest?.issues ?? []) {
         if (item.issueNum === issue && item.worktreePath) add(item.worktreePath, item.branch ?? `agent/issue-${issue}`, true);
       }
@@ -344,6 +349,7 @@ function recoverySessions(root: string, issue: number): { dirs: string[]; worktr
   }
   // Also protect worktrees left before the manifest recorded their location.
   for (const entry of optionalEntries(join(root, '.worktrees'))) {
+    if (worktrees.some((worktree) => worktree.path === join(root, '.worktrees', entry.name))) continue;
     if (entry.name === `issue-${issue}`) add(join(root, '.worktrees', entry.name), `agent/issue-${issue}`, true);
     if (entry.name === `session-issue-${issue}` || entry.name.startsWith(`session-issue-${issue}-`)) {
       add(join(root, '.worktrees', entry.name), `session/${entry.name.slice('session-'.length)}`, true);
@@ -1302,6 +1308,7 @@ async function superviseFactory(
           // Finish a partially applied reconciliation question after a failed label update.
           && !(q.status === 'open' && q.key === `reconcile:${issue.number}:has-commits`)),
       ).map((issue) => issue.number);
+      const uncertainOwnership = new Map<number, string>();
       const leaseAlive = (issue: number): boolean => {
         try {
           const key = `issue-${issue}`;
@@ -1309,10 +1316,20 @@ async function superviseFactory(
           if (raw === null) return false;
           const lease = readLease(paths.leasesDir, key);
           // Malformed/unreadable ownership is deferred, never treated as missing.
-          return !lease || lease.key !== key || !isLeaseStale(lease, { now: actions.now() });
-        } catch { return true; }
+          if (!lease || lease.key !== key) {
+            uncertainOwnership.set(issue, 'cannot inspect issue lease');
+            return true;
+          }
+          return !isLeaseStale(lease, { now: actions.now() });
+        } catch {
+          uncertainOwnership.set(issue, 'cannot inspect issue lease');
+          return true;
+        }
       };
       const locks = new Map(inProgress.map((issue) => [issue, actions.sessionLockAlive(issue)]));
+      for (const [issue, alive] of locks) {
+        if (alive === null) uncertainOwnership.set(issue, 'cannot inspect session lock');
+      }
       const candidates = findStrandedIssues({
         inProgress,
         leases: inProgress.map((issue) => ({ issue, alive: leaseAlive(issue) })),
@@ -1344,8 +1361,12 @@ async function superviseFactory(
         relabel: actions.reconcileRelabel,
         ask: (question) => ask(question) !== null,
       });
-      lastReconcileDegraded = result.failed.length > 0;
+      for (const [issue, reason] of uncertainOwnership) result.skipped.push({ issue, reason, retry: true });
+      lastReconcileDegraded = result.failed.length > 0 || result.skipped.some((entry) => entry.retry);
       record('issues.reconciled', { tick, ...result });
+      for (const deferred of result.skipped.filter((entry) => entry.retry)) {
+        log.warn(`Factory: recovery of #${deferred.issue} deferred (${deferred.reason})`);
+      }
       for (const failure of result.failed) log.warn(`Factory: recovery of #${failure.issue} failed (${failure.error})`);
     } catch (err) {
       lastReconcileDegraded = true;

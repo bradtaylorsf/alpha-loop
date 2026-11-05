@@ -92,8 +92,10 @@ If a session worktree or preserved branch has unpushed commits, the factory pres
 `reconcile:<N>:has-commits` in `questions.md`, including its branch, worktree path, and recovery
 guidance. The issue moves to `needs-human-input`. Inspect and push or resume that work before
 answering; applying the answer makes the issue ready again. Recovery questions and comments are
-deduplicated when a GitHub update must be retried. Unreadable ownership records or uncertain git
-comparisons defer recovery until a later pass, with recovery outcomes recorded in `events.jsonl`.
+deduplicated when a GitHub update must be retried. Both the issue checkout and the separate session
+checkout are inspected using their own branches. Unreadable ownership records or uncertain git
+comparisons defer recovery until a later pass and keep `--until-idle` running so it can retry. These
+deferrals are logged, with recovery outcomes recorded in `events.jsonl`.
 
 Orphaned PM results are processed before stale `taken` inbox ideas are reset to pending, at startup
 and every tick. Active PM ideas stay taken. Dry runs perform none of these recovery writes.

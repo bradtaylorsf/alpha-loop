@@ -54,20 +54,29 @@ describe('applyReconcile', () => {
     expect(release).toHaveBeenCalled();
   });
 
-  it.each(['ineligible', 'live-session', 'uncertain-session', 'unknown-commits', 'lost-claim'])(
+  it.each(['ineligible', 'live-session', 'unknown-commits', 'lost-claim'])(
     'defers %s after selection', (reason) => {
       const { deps, owned, release } = actions();
       if (reason === 'ineligible') deps.eligible.mockReturnValue(false);
       if (reason === 'live-session') deps.sessionLockAlive.mockReturnValue(true);
-      if (reason === 'uncertain-session') deps.sessionLockAlive.mockReturnValue(null);
       if (reason === 'unknown-commits') deps.inspectCommits.mockReturnValue({ status: 'unknown', reason: 'git failed' });
       if (reason === 'lost-claim') owned.mockReturnValue(false);
-      expect(applyReconcile([2], deps).skipped).toHaveLength(1);
+      const result = applyReconcile([2], deps);
+      expect(result.skipped).toHaveLength(1);
+      if (reason === 'unknown-commits') expect(result.skipped[0].retry).toBe(true);
       expect(deps.relabel).not.toHaveBeenCalled();
       expect(deps.comment).not.toHaveBeenCalled();
       expect(release).toHaveBeenCalledTimes(reason === 'ineligible' ? 0 : 1);
     },
   );
+
+  it('reports unreadable session ownership after claiming so recovery can retry', () => {
+    const { deps, release } = actions();
+    deps.sessionLockAlive.mockReturnValue(null);
+    expect(applyReconcile([2], deps).failed).toEqual([{ issue: 2, error: 'cannot inspect session lock' }]);
+    expect(deps.relabel).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalled();
+  });
 
   it('does not recover when a new owner wins the claim', () => {
     const { deps } = actions();
