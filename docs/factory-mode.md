@@ -100,6 +100,16 @@ deferrals are logged, with recovery outcomes recorded in `events.jsonl`.
 Orphaned PM results are processed before stale `taken` inbox ideas are reset to pending, at startup
 and every tick. Active PM ideas stay taken. Dry runs perform none of these recovery writes.
 
+To verify crash recovery from the repository root, build and run its policy and supervisor tests:
+
+```bash
+pnpm build && pnpm test -- --runTestsByPath tests/lib/factory-reconcile.test.ts tests/lib/factory.test.ts
+```
+
+The `--` after `pnpm test` forwards `--runTestsByPath` to Jest. Without it, pnpm 9.0.0 rejects the
+option before running any tests. These suites use temporary state and Git repositories with injected
+GitHub actions and workers.
+
 ### PM outcomes
 
 | PM result | Inbox | Question |
