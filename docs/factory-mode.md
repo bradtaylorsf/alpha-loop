@@ -110,6 +110,11 @@ The `--` after `pnpm test` forwards `--runTestsByPath` to Jest. Without it, pnpm
 option before running any tests. These suites use temporary state and Git repositories with injected
 GitHub actions and workers.
 
+If a running issue pipeline repeatedly reports this option error, its verification command is cached
+in the loaded plan. Editing a `plan-issue-446.json` copy during a fix turn does not change that command.
+Pause the affected issue and start a fresh verification with the corrected command above; retain the
+saved worktree and commits when resuming.
+
 ### PM outcomes
 
 | PM result | Inbox | Question |
