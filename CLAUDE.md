@@ -26,13 +26,15 @@ alpha-loop run --issue <N>       # Process exactly one ready issue
 alpha-loop run --epic <N>        # Process an epic (sub-issues in checklist order, auto-verify on completion)
 alpha-loop run --epics <ids>     # Process multiple epics in order, one session PR per epic
 alpha-loop run --epics <ids> --queue-branch-mode independent --parallel <n> # Run dependency-ready epics concurrently
-alpha-loop run --verify-only <N> # Run just the epic verification pass
+alpha-loop run --verify-only <N> # Verify a pinned base-branch snapshot; persist verdict, audit artifact, and stage telemetry
 alpha-loop daemon        # Run hosted daemon mode continuously
 alpha-loop daemon --mode feedback-only # Poll feedback and resume without selecting new work
 alpha-loop scan          # Generate/refresh project context
 alpha-loop plan          # Generate project scope (milestones + issues) from seed inputs
 alpha-loop add           # Create a new issue from a free-form description using AI
 alpha-loop triage        # Analyze and improve existing issues
+alpha-loop triage --dry-run      # Preview and save .alpha-loop/triage-<timestamp>.json
+alpha-loop triage --apply <file> # Replay a saved plan without another AI analysis
 alpha-loop roadmap       # Organize open issues into milestones
 alpha-loop roadmap --queue       # Recommend the next ordered epic run queue
 alpha-loop vision        # (deprecated) Use "alpha-loop plan" instead

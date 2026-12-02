@@ -1,4 +1,5 @@
-import { createSession, ensureSessionWorktree, saveResult, getPreviousResult, finalizeSession, writeCrashMarker, loadCrashMarkers, clearCrashMarker } from '../../src/lib/session';
+import { createSession, createVerifySession, ensureSessionWorktree, saveResult, getPreviousResult, finalizeSession, writeCrashMarker, loadCrashMarkers, clearCrashMarker, recordEpicVerificationAudit, writeEpicVerificationAuditArtifact } from '../../src/lib/session';
+import type { EpicVerificationAudit } from '../../src/lib/session';
 import type { PipelineResult } from '../../src/lib/pipeline';
 import type { BranchAncestryMode, QueueSessionContext } from '../../src/lib/epic-queue';
 
@@ -224,6 +225,61 @@ describe('createSession', () => {
     );
   });
 
+  test('persists epic verification audit metadata in the durable manifest', () => {
+    const session = createSession(makeConfig(), { epicNum: 397, epicTitle: 'Pinned verification' });
+    const initialWrite = mockWriteFileSync.mock.calls.find((call) => String(call[0]).endsWith('session.json.tmp'));
+    const initialManifest = String(initialWrite?.[1]);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(initialManifest);
+    const audit: EpicVerificationAudit = {
+      epicNumber: 397,
+      pinnedRef: 'session/epic-397-pinned-verification',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [{
+        issueNum: 398,
+        url: 'https://github.com/owner/repo/pull/501',
+        mergeCommitSha: 'a4670c1f3ac86c916a0f4f5d4dc6f7150d15b5c3',
+      }],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    };
+
+    recordEpicVerificationAudit(session, audit);
+
+    const updatedWrite = mockWriteFileSync.mock.calls.at(-1);
+    expect(String(updatedWrite?.[0])).toContain('session.json.tmp');
+    expect(JSON.parse(String(updatedWrite?.[1])).epicVerification).toEqual(audit);
+  });
+
+  test('writes the standalone verify-only audit artifact atomically', () => {
+    const audit = {
+      epicNumber: 397,
+      pinnedRef: 'master',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    } satisfies EpicVerificationAudit;
+
+    const artifactPath = writeEpicVerificationAuditArtifact('/tmp/verify-397', audit);
+
+    expect(artifactPath).toBe('/tmp/verify-397/epic-verification.json');
+    expect(mockWriteFileSync).toHaveBeenCalledWith(
+      '/tmp/verify-397/epic-verification.json.tmp',
+      `${JSON.stringify(audit, null, 2)}\n`,
+    );
+    expect(mockRenameSync).toHaveBeenCalledWith(
+      '/tmp/verify-397/epic-verification.json.tmp',
+      '/tmp/verify-397/epic-verification.json',
+    );
+  });
+
   test('uses mergeTo as branch name when provided', () => {
     const session = createSession(makeConfig({ mergeTo: 'my-branch' }));
     expect(session.branch).toBe('my-branch');
@@ -392,6 +448,42 @@ describe('createSession', () => {
     expect(headMutations.length).toBeGreaterThan(0);
     expect(headMutations.every(([, options]) => sessionPaths.has(options?.cwd))).toBe(true);
     expect(headMutations.some(([, options]) => options?.cwd === process.cwd())).toBe(false);
+  });
+});
+
+describe('createVerifySession', () => {
+  test('creates a flat verify session with a durable running manifest and trace references', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-08-15T12:34:56.000Z'));
+
+    try {
+      const session = createVerifySession(makeConfig(), 396);
+
+      expect(session.name).toBe('verify-396-1786797296000');
+      expect(session.resultsDir).toContain('.alpha-loop/sessions/verify-396-1786797296000');
+      expect(session.logsDir).toBe(`${session.resultsDir}/logs`);
+      expect(session.worktreePath).toBeUndefined();
+
+      const manifestWrite = mockWriteFileSync.mock.calls.find((call) => String(call[0]).endsWith('session.json.tmp'));
+      expect(manifestWrite).toBeDefined();
+      const manifest = JSON.parse(String(manifestWrite?.[1]));
+      expect(manifest).toEqual(expect.objectContaining({
+        name: session.name,
+        parentEpicNumber: 396,
+        status: 'running',
+        stage: 'verify',
+        worktree: null,
+        verification: {
+          epicNumber: 396,
+          status: 'running',
+          verdict: null,
+          closedEpic: false,
+        },
+      }));
+      expect(manifest.logs.traceDir).toBe('.alpha-loop/traces/verify-396-1786797296000');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
