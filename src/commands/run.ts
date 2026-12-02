@@ -19,6 +19,7 @@ import { processIssue, processBatch, finalizeQuickRun, runFullSuiteGate } from '
 import { isChangedTestScopeEnabled } from '../lib/testing.js';
 import {
   createSession,
+  createVerifySession,
   ensureSessionWorktree,
   finalizeSession,
   recordSessionBackgroundTaskError,
@@ -53,7 +54,7 @@ import { saveCapturedCase, detectFailureStep } from '../lib/eval.js';
 import { readGateResult, formatGateFindings } from '../lib/pipeline.js';
 import { spawnAgent } from '../lib/agent.js';
 import { buildSessionReviewPrompt, type EpicPromptContext } from '../lib/prompts.js';
-import { writeTraceToSubdir } from '../lib/traces.js';
+import { runDir, writeTraceToSubdir } from '../lib/traces.js';
 import { validateGeneratedMarkdownForCommit } from '../lib/scan-validation.js';
 import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { validateIssueQueue, printValidationReport, commentOnIncompleteIssues, parseDependencies, type ValidationReport } from '../lib/validation.js';
@@ -678,6 +679,7 @@ async function runEpicVerificationFlow(
   epicNum: number,
   config: Config,
   session: SessionContext | null,
+  options: { standalone?: boolean } = {},
 ): Promise<EpicVerificationFlowResult> {
   const epic = getIssueWithComments(config.repo, epicNum);
   if (!epic) {
@@ -735,8 +737,11 @@ async function runEpicVerificationFlow(
     mkdirSync(logsDir, { recursive: true });
   }
 
+  // A standalone --verify-only run owns a dedicated verify session (status and
+  // verdict live in its manifest), but its audit stays the documented
+  // epic-verification.json artifact in that session's directory.
   const persistAudit = (audit: EpicVerificationAudit): void => {
-    if (session) {
+    if (session && !options.standalone) {
       const manifest = recordEpicVerificationAudit(session, audit);
       if (!manifest) {
         throw new Error(`Could not persist epic #${epicNum} verification audit in the session manifest`);
@@ -805,7 +810,7 @@ async function runEpicVerificationFlow(
     subIssues,
     mergedPRs,
     verificationTarget: { ref: pinnedRef, sha: pinnedSha, resolvedAt },
-  }, config, logsDir);
+  }, config, logsDir, session ? { telemetryDir: runDir(session.name) } : undefined);
   persistAudit(result.audit);
 
   if (config.dryRun) {
@@ -3328,7 +3333,41 @@ export async function runCommand(options: RunOptions): Promise<void> {
         });
       }
       log.step(`Running verify-only pass for epic #${options.verifyOnly}`);
-      const verification = await runEpicVerificationFlow(options.verifyOnly, config, null);
+      const verifySession = config.dryRun ? null : createVerifySession(config, options.verifyOnly);
+      let verification: EpicVerificationFlowResult;
+      try {
+        verification = await runEpicVerificationFlow(options.verifyOnly, config, verifySession, { standalone: true });
+      } catch (err) {
+        if (verifySession) {
+          recordSessionError(verifySession, {
+            issueNum: options.verifyOnly,
+            stage: 'verify',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          transitionSessionStatus(verifySession, 'failed', 'failed', {
+            verification: {
+              epicNumber: options.verifyOnly,
+              status: 'failure',
+              verdict: null,
+              closedEpic: false,
+            },
+          });
+        }
+        throw err;
+      }
+      if (verifySession) {
+        const terminalStatus = verification.status === 'failure' ? 'failed' : 'completed';
+        transitionSessionStatus(verifySession, terminalStatus, terminalStatus, {
+          verification: {
+            epicNumber: options.verifyOnly,
+            status: verification.status,
+            verdict: verification.verdict === 'pass' || verification.verdict === 'partial' || verification.verdict === 'fail'
+              ? verification.verdict
+              : null,
+            closedEpic: verification.closedEpic,
+          },
+        });
+      }
       if (verification.failure?.exitCode !== undefined) {
         throw new CommandExitError({
           code: verification.failure.code,
