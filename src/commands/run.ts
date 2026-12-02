@@ -2190,7 +2190,12 @@ async function executeSessionRun(
   if (activeEpic !== undefined && !epicAbort && !config.dryRun) {
     try {
       const remaining = epicChecklist.filter((r) => !r.checked);
-      if (remaining.length === 0) {
+      if (remaining.length === 0 && options.factoryWorker !== undefined) {
+        // Verification is pinned to one ref, and a factory worker's session branch
+        // holds only its own issue: siblings live on other, maybe unshipped,
+        // branches. Verifying here would fail a finished worker over their code.
+        log.info(`Epic #${activeEpic}: all sub-issues are done — after their session PRs ship, verify with: alpha-loop run --verify-only ${activeEpic}`);
+      } else if (remaining.length === 0) {
         log.step(`All sub-issues of epic #${activeEpic} are complete — running verification pass`);
         const verification = await runEpicVerificationFlow(activeEpic, config, session);
         verificationClosedEpic = verification.closedEpic;

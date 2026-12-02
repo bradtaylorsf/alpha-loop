@@ -431,5 +431,7 @@ factory:
 - Issues stranded `in-progress` by a crashed worker are not reclaimed automatically yet (#446).
 - The independent reviewer library and ship policy gate are available; supervisor review scheduling
   and YAML wiring are pending. There is no post-merge QA role yet (#451).
+- Developer workers do not verify a finished epic, because each one's branch holds only its own issue.
+  Once the epic's session PRs are merged, run `alpha-loop run --verify-only <epic>`.
 - On repos where the protected branch requires an approving review and the loop opens PRs under your
   own account, the shipper cannot merge into that branch without `ship.admin_merge`. It asks instead.

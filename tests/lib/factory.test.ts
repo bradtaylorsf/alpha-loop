@@ -1500,7 +1500,7 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
 
   it('records the answer through feedback ingest and relabels the issue ready', () => {
     mockIngest.mockReturnValue({ status: 'processed' });
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockIngest).toHaveBeenCalledWith(expect.objectContaining({
@@ -1517,11 +1517,24 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
   it('falls back to a marked issue comment when ingest throws', () => {
     mockIngest.mockImplementation(() => { throw new Error('no session'); });
     mockComment.mockReturnValue(true);
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockComment).toHaveBeenCalledWith('o/r', 5, expect.stringContaining(`<!-- factory:answer=${q.id} -->`));
     expect(mockComment.mock.calls[0][2]).toContain('Use v2');
+  });
+
+  it('does not comment twice when ingest posted the answer but could not relabel', () => {
+    mockIngest.mockImplementation(() => { throw Object.assign(new Error('labels'), { commentPosted: true }); });
+    mockLabel.mockReturnValue(true);
+    expect(applyIssueAnswer(config, q)).toEqual({ applied: true, note: 'answer commented on #5; relabeled ready' });
+    expect(mockComment).not.toHaveBeenCalled();
+  });
+
+  it('says so when the issue could not be relabeled ready', () => {
+    mockIngest.mockReturnValue({ status: 'processed' });
+    mockLabel.mockReturnValue(false);
+    expect(applyIssueAnswer(config, q).note).toContain('could not relabel ready');
   });
 
   it('reports not applied when the fallback comment fails', () => {

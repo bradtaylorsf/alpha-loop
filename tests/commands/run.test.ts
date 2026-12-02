@@ -1265,6 +1265,26 @@ describe('runCommand', () => {
       expect(mockEnsureSessionWorktree).toHaveBeenCalledWith(expect.anything(), expect.anything(), { createDraftPr: false });
     });
 
+    test('defers epic verification when its issue completes the checklist', async () => {
+      // The worker's branch lacks its siblings' code, so verifying there would
+      // fail a finished worker.
+      stubContext();
+      mockListEpics.mockReturnValue([
+        { number: 195, title: 'Parent Epic', body: '- [x] #41 Sibling\n- [ ] #42 Target issue', labels: ['epic'] } as any,
+      ]);
+      mockGetEpicSubIssues.mockReturnValue([
+        { number: 41, checked: true, lineIndex: 0 },
+        { number: 42, checked: false, lineIndex: 1 },
+      ]);
+
+      await runCommand({ issue: 42, factoryWorker: contextPath, skipTests: true, skipLearn: true });
+
+      expect(mockUpdateEpicChecklist).toHaveBeenCalledWith('owner/repo', 195, 42, true);
+      expect(mockLog.info).toHaveBeenCalledWith(expect.stringContaining('run --verify-only 195'));
+      expect(mockVerifyEpic).not.toHaveBeenCalled();
+      expect(writtenResult()).toEqual(expect.objectContaining({ status: 'success', failures: [] }));
+    });
+
     test('writes a failure result and exits non-zero when the issue is not eligible', async () => {
       stubContext();
       mockGetIssueWithComments.mockReturnValue({

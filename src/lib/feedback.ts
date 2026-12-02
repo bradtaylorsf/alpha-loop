@@ -772,7 +772,11 @@ export function ingestFeedback(input: IngestFeedbackInput): FeedbackIngestResult
   if (sessionUpdate.resumeCommand && association.issueNumber) {
     for (const change of githubLabelChangesForStatus('resume_requested', input.readyLabel ?? 'ready')) {
       if (!labelIssue(repo, association.issueNumber, change.add, change.remove)) {
-        throw new Error(`Failed to update resume-requested labels on ${repo}#${association.issueNumber}.`);
+        // Callers must not repost: the comment above is already on the issue.
+        throw Object.assign(
+          new Error(`Failed to update resume-requested labels on ${repo}#${association.issueNumber}.`),
+          { commentPosted: true },
+        );
       }
     }
   }

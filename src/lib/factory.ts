@@ -279,15 +279,23 @@ export function applyIssueAnswer(config: Config, q: FactoryQuestion): { applied:
     }
     note = `answer recorded on #${q.issue} via feedback ingest`;
   } catch (err) {
-    log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
-    const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
-    if (!commentIssue(config.repo, q.issue, body)) {
-      return { applied: false, note: `could not comment on #${q.issue}` };
+    if ((err as { commentPosted?: boolean }).commentPosted) {
+      note = `answer commented on #${q.issue}`;
+    } else {
+      log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
+      const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
+      if (!commentIssue(config.repo, q.issue, body)) {
+        return { applied: false, note: `could not comment on #${q.issue}` };
+      }
+      note = `answer commented on #${q.issue}`;
     }
-    note = `answer commented on #${q.issue}`;
   }
-  labelIssue(config.repo, q.issue, ready, NEEDS_HUMAN_LABEL);
-  labelIssue(config.repo, q.issue, ready, FAILED_LABEL);
+  // Either call adds `ready`; one may fail just because the repo lacks the label it removes.
+  const cleared = [NEEDS_HUMAN_LABEL, FAILED_LABEL].map((label) => labelIssue(config.repo, q.issue!, ready, label));
+  if (!cleared.some(Boolean)) {
+    log.warn(`Factory: answer ${q.id} is recorded but #${q.issue} could not be labeled ${ready}; add the label by hand`);
+    return { applied: true, note: `${note}; could not relabel ${ready}` };
+  }
   return { applied: true, note: `${note}; relabeled ${ready}` };
 }
 
