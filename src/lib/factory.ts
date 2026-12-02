@@ -356,10 +356,7 @@ export function createDefaultFactoryActions(
         return name || null;
       };
     })(),
-    closeIssue: (n) => {
-      closeIssue(config.repo, n, 'completed');
-      return true;
-    },
+    closeIssue: (n) => closeIssue(config.repo, n, 'completed'),
   };
 }
 
