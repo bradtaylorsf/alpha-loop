@@ -67,12 +67,12 @@ alpha-loop run --issue 42
 
 For planned feature work, use epics as the unit you schedule and ship:
 
-1. `alpha-loop triage` reviews open issues, proposes cleanup, and groups related ready issues into parent epics with ordered child checklists.
+1. `alpha-loop triage --dry-run` reviews open issues, proposes cleanup, and groups related ready issues into parent epics with ordered child checklists. Review the saved `.alpha-loop/triage-<timestamp>.json`, then replay it with `alpha-loop triage --apply <file>` (and optionally `--yes`) so no second AI analysis can change the plan.
 2. `alpha-loop roadmap` schedules parent epic issues into milestones, while still scheduling standalone issues that are not part of an epic.
 3. `alpha-loop run --epic <N>` ships the epic's child issues in checklist order. Agents working on each child issue receive the parent epic goal, acceptance criteria, and sibling checklist as context.
 4. `alpha-loop roadmap --queue` recommends the next ordered epic queue, explains blockers and risks, and prints the exact `alpha-loop run --epics ...` command.
 5. `alpha-loop run --epics <A,B,C>` runs several parent epics back-to-back in that exact order, with a separate session branch and PR for each epic.
-6. `alpha-loop run --verify-only <N>` re-runs the epic verification pass when you need to re-check shipped child issues against the parent acceptance criteria.
+6. `alpha-loop run --verify-only <N>` pins the configured base branch to a commit SHA and re-runs the epic verification pass when you need to re-check shipped child issues against the parent acceptance criteria. The verdict is persisted in `alpha-loop history`, and the verification agent's measured or explicitly unmeasured spend is included in telemetry reports.
 
 Use `alpha-loop run --issue <N>` when you need to restart or process exactly one ready issue. If that issue appears in exactly one open parent epic checklist, the agent receives that parent epic context and the resulting PR still includes `Part of #<epic>`; if multiple open epics reference it, Alpha Loop exits instead of guessing.
 
@@ -128,7 +128,11 @@ This lets you plan work in GitHub milestones and control exactly how much the lo
 
 ### Session Branches
 
-When `auto_merge` is enabled (default), Alpha Loop creates a session branch (e.g., `session/20260331-002240`) and merges each issue's PR into it. This keeps your main branch clean until you're ready to merge the whole session.
+When `auto_merge` is enabled (default), Alpha Loop creates a session branch (e.g., `session/20260331-002240`) and merges each issue's PR into it. Before each merge, it waits for GitHub checks to appear and finish. With the default gate, a failed check, an empty check rollup, or a timeout leaves the PR open and preserves its worktree. This keeps your main branch clean until you're ready to merge the whole session.
+
+The merge gate waits up to 30 seconds for checks to register, polls every 5 seconds, never attempts a merge before the PR is 10 seconds old, and uses `merge_gate.timeout_seconds` as the check-wait deadline. GitHub's `success`, `neutral`, and `skipped` conclusions count as successful terminal checks. Set `require_checks: false` only for a repository that intentionally has no CI. `on_timeout: warn` is an explicit fail-open escape hatch for inconclusive or still-pending checks; the minimum PR age still applies, terminal failures still block, and an empty rollup still blocks when checks are required. After the merge command, Alpha Loop verifies that GitHub reports both `state: MERGED` and a `mergedAt` timestamp; queueing or any other zero-exit non-merge leaves recovery state intact. Alpha Loop implements this wait itself instead of using `gh pr merge --auto`, because GitHub auto-merge depends on branch protection and required checks that may be unavailable for private repositories on some plans.
+
+If project context is stale when a session starts, Alpha Loop regenerates context and managed agent instructions inside the isolated session worktree. Valid generated changes become the session branch's first commit before that branch is pushed or its draft PR is opened, so they follow the normal review path and never dirty or push the base-branch checkout. Invalid or missing scan output stops the session before publication.
 
 ### Learnings
 
@@ -316,6 +320,7 @@ Use `--issue <N>` to resume a specific issue.
 
 `alpha-loop history <session>` shows both unrecovered `crash-<N>.json` markers and recovered result files separately from normal successes and failures.
 Durable session manifests also show active, paused, waiting-for-feedback, QA-requested, resumed, completed, failed, and cleaned-up states, including the saved branch needed to recreate a missing worktree.
+Verify-only runs appear under their flat `verify-<epic>-<epoch>` names with a terminal status and verdict. Legacy verify directories are inferred from their logs when possible; sessions with no manifest, result, crash marker, or parseable verdict display as `unknown`, never `running`.
 
 ### Feedback Ingestion (`alpha-loop feedback ingest`)
 
@@ -350,7 +355,7 @@ During live verification, the agent takes screenshots at key states and saves th
 | `alpha-loop run --epics <ids>` | Process an ordered comma-separated queue of epics, one session branch and PR per epic |
 | `alpha-loop run --epics <ids> --queue-branch-mode independent` | Run queued epics without stacking later session branches on earlier ones |
 | `alpha-loop run --epics <ids> --queue-branch-mode independent --parallel <n>` | Run up to `n` dependency-ready epics concurrently in topological waves |
-| `alpha-loop run --verify-only <N>` | Run just the epic verification pass — evaluates merged PRs against acceptance criteria |
+| `alpha-loop run --verify-only <N>` | Pin the configured base branch to a commit SHA and run just the epic verification pass; persist its verdict and include verification spend in telemetry |
 | `alpha-loop daemon` | Run hosted daemon mode continuously for repo stewardship |
 | `alpha-loop daemon --mode feedback-only` | Poll feedback and resume eligible sessions without triage or new work selection |
 | `alpha-loop scan` | Generate/refresh project context and instructions file |
@@ -394,8 +399,10 @@ During live verification, the agent takes screenshots at key states and saves th
 | `alpha-loop plan --resume` | Create GitHub resources from the saved `.alpha-loop/plan.json` draft |
 | `alpha-loop plan --yes --seed <file>` | Non-interactive mode: accept all AI recommendations |
 | `alpha-loop triage` | Analyze open issues, clean up backlog noise, and propose/apply epic groups |
-| `alpha-loop triage --dry-run` | Display cleanup findings and epic proposals without making changes |
-| `alpha-loop triage --yes` | Non-interactive mode: apply AI-selected cleanup actions and epic proposals |
+| `alpha-loop triage --dry-run` | Display findings and save the exact reviewed plan to `.alpha-loop/triage-<timestamp>.json` without making changes |
+| `alpha-loop triage --apply <file>` | Apply a saved triage plan without running AI analysis again |
+| `alpha-loop triage --apply <file> --yes` | Non-interactive replay: apply only the entries marked `selected` in the saved plan |
+| `alpha-loop triage --yes` | Generate a new analysis and apply its selected entries without prompts; use `--apply` to replay a reviewed plan |
 | `alpha-loop roadmap` | Schedule parent epics and standalone issues into milestones using AI analysis |
 | `alpha-loop roadmap --queue` | Recommend the next ordered epic run queue without making changes |
 | `alpha-loop roadmap --queue --milestone <name>` | Recommend an epic run queue within a release or sprint milestone |
@@ -467,6 +474,10 @@ test_command: pnpm test
 # changed_test_command: pnpm jest --findRelatedTests --passWithNoTests {files}
 dev_command: pnpm dev
 auto_merge: true
+merge_gate:
+  require_checks: true      # Empty statusCheckRollup blocks the merge
+  timeout_seconds: 900      # Check-wait deadline before applying on_timeout
+  on_timeout: block         # block (default) or warn (explicit fail-open)
 
 # Optional browser QA profile for websites and web apps
 web_app:
@@ -563,6 +574,9 @@ eval_dir: .alpha-loop/evals
 | `max_issues` | `0` | Max issues to process per session (0 = unlimited) |
 | `max_session_duration` | `0` | Max session duration in seconds (0 = unlimited) |
 | `auto_merge` | `true` | Auto-merge issue PRs into the session branch |
+| `merge_gate.require_checks` | `true` | Require at least one GitHub check; an empty rollup blocks the merge |
+| `merge_gate.timeout_seconds` | `900` | Check-wait deadline (minimum 1 second) before applying `on_timeout`; the 10-second minimum PR age still applies |
+| `merge_gate.on_timeout` | `block` | `block` leaves an inconclusive PR open; `warn` explicitly permits merging after timeout |
 | `merge_to` | (none) | Use an existing branch instead of creating a session branch |
 | `skip_tests` | `false` | Skip test execution |
 | `skip_review` | `false` | Skip code review |
@@ -614,8 +628,8 @@ eval_dir: .alpha-loop/evals
 | `automation_policy.max_paused_sessions` | `0` | Maximum paused/waiting sessions (`0` = unlimited) |
 | `automation_policy.max_issues_per_session` | `0` | Maximum issues hosted automation may process in one session (`0` = unlimited) |
 | `automation_policy.max_session_minutes` | `0` | Runtime limit for hosted automation sessions (`0` = unlimited) |
-| `automation_policy.max_session_cost_usd` | `0` | Estimated session budget limit (`0` = unlimited) |
-| `automation_policy.max_issue_cost_usd` | `0` | Estimated per-issue budget limit (`0` = unlimited) |
+| `automation_policy.max_session_cost_usd` | `0` | Measured session budget limit; unmeasured cost pauses enforcement (`0` = unlimited) |
+| `automation_policy.max_issue_cost_usd` | `0` | Measured per-issue budget limit; unmeasured cost pauses enforcement (`0` = unlimited) |
 | `daemon.mode` | `full` | Hosted daemon mode: `full`, `triage-only`, `feedback-only`, or `run-only` |
 | `daemon.triage_interval` | `900` | Seconds between intake triage ticks |
 | `daemon.feedback_interval` | `60` | Seconds between feedback poll and resume ticks |
@@ -792,6 +806,12 @@ routing:
 
 **Backwards compatibility:** If you don't set `routing`, alpha-loop uses the top-level `agent:` / `model:` / `pipeline:` exactly as before — no behavior change.
 
+Routing telemetry distinguishes provider-reported tokens from output-length
+estimates. Unknown model pricing is rendered as `n/a` and excluded from cost
+baselines; `$0` is reserved for an agent-reported zero or an explicit `0/0`
+pricing entry. See [docs/telemetry.md](docs/telemetry.md) for provenance and
+coverage fields.
+
 ### Local Model Support
 
 Alpha Loop can run the token-heavy middle of the Loop (Build, Test) against an open-weight coding model on your own machine — typically a 30B-class model in LM Studio or Ollama — while keeping frontier models for Plan and Review. On a 64GB+ Apple Silicon Mac this typically cuts cost-per-issue by 60–80% without sacrificing Plan/Review quality.
@@ -867,9 +887,9 @@ alpha-loop run --epics 205,166,214
 
 The queue is validated before any work starts. Each listed issue must exist, be labeled `epic`, not be duplicated, and be open unless it is already closed as completed. Alpha Loop processes sequential queues in the given order, creates/finalizes one session branch and PR per epic, and stops on the first failure. By default, queues use `stacked` ancestry. For independent work, add `--queue-branch-mode independent --parallel 2`: Alpha Loop derives topological waves from queued `Depends on #N` references, runs up to two ready epics as child processes, and waits for each wave before starting dependents. A failed epic does not cancel siblings already running; unrelated later epics continue, failed dependents are recorded as skipped, and the queue exits nonzero.
 
-Parallel worker output is stored in `.alpha-loop/sessions/queue-<timestamp>/epic-<N>.log`. The atomic `queue.json` manifest records the concurrency limit, waves, dependencies, per-epic status and log path, and dependency-failure skips. Use `alpha-loop history queue-<timestamp>` to inspect progress. `--parallel` requires independent mode; stacked branches are inherently sequential. `--dry-run` prints the validated wave schedule without mutating GitHub or git state.
+Parallel worker output is stored in `.alpha-loop/sessions/queue-<timestamp>/epic-<N>.log`. The atomic `queue.json` manifest records the concurrency limit, waves, dependencies, per-epic status and log path, and dependency-failure skips. Each worker independently refreshes stale context only in its own session worktree and carries any generated changes on its own session branch; the coordinator does not write generated files to the shared checkout. Use `alpha-loop history queue-<timestamp>` to inspect progress. `--parallel` requires independent mode; stacked branches are inherently sequential. `--dry-run` prints the validated wave schedule without mutating GitHub or git state.
 
-Sub-issues are processed in checklist order (not issue-number order). Each sub-issue PR gets `Part of #165` appended, and the epic body's checkboxes auto-flip from `- [ ]` to `- [x]` as PRs merge. When every sub-issue has shipped, the loop runs a verification pass against each sub-issue's acceptance criteria — on `pass` the epic is auto-closed, on `partial` or `fail` it stays open with a `needs-human-input` label and a structured comment explaining the gaps.
+Sub-issues are processed in checklist order (not issue-number order). Each sub-issue PR gets `Part of #165` appended, and the epic body's checkboxes auto-flip from `- [ ]` to `- [x]` as PRs merge. When every sub-issue has shipped, the loop pins the active session branch to a commit SHA and runs a fresh-agent verification pass against each sub-issue's acceptance criteria and resulting PR merge commit. On `pass` the epic is auto-closed; on `partial` or `fail` it stays open with a `needs-human-input` label and a structured comment explaining the gaps and naming the inspected SHA. Audit metadata is stored in the durable session manifest; `--verify-only` writes `epic-verification.json` in its dedicated `.alpha-loop/sessions/verify-*` directory.
 
 See [docs/epics.md](docs/epics.md) for the full feature reference, including `--verify-only`, the `prefer_epics` config option, skip rules, and safety rails.
 
@@ -920,11 +940,14 @@ What needs to be done.
 | `.alpha-loop/context.md` | Yes | Auto-generated project context |
 | `.alpha-loop/learnings/` | Yes | Learning files, session manifests, and session summaries (shared with team) |
 | `.alpha-loop/evals/` | Yes | Eval cases (YAML) and score history (`scores.jsonl`) |
+| `.alpha-loop/triage-<timestamp>.json` | Yes | Versioned, repository-bound triage preview for deterministic `triage --apply` replay |
 | `.alpha-loop/traces/` | No (gitignored) | Meta-Harness style execution traces per session |
 | `.alpha-loop/sessions/` | No (gitignored) | Local session logs, results JSON, screenshots |
 | `.alpha-loop/sessions/<session>/session.json` | No (gitignored) | Durable resumable session state with issue, branch, worktree, PR, stage, status, prompts, transcripts, and logs |
+| `.alpha-loop/sessions/verify-<epic>-<epoch>/session.json` | No (gitignored) | Flat verify-only session manifest with terminal status, epic verdict, log path, and trace reference |
 | `.alpha-loop/sessions/<session>/session.lock` | No (gitignored) | Held by the live run or resume that owns the session; a second run of the same epic/milestone fails fast, and locks from dead processes are reclaimed automatically |
 | `.alpha-loop/sessions/queue-<timestamp>/queue.json` | No (gitignored) | Multi-epic queue manifest with status, dependency waves, concurrency, session PRs, logs, and failures |
+| `.alpha-loop/sessions/verify-<epic>-<timestamp>/epic-verification.json` | No (gitignored) | Verify-only audit with pinned/reported SHAs, merged PR commits, verdict, and fresh-agent memory mode |
 | `.alpha-loop/feedback/` | No (gitignored) | Local idempotency records for external feedback adapter events |
 | `.alpha-loop/auth/` | No (gitignored) | Saved browser auth state for verification |
 | `.worktrees/` | No (gitignored) | Temporary git worktrees during processing |

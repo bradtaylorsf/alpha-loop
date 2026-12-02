@@ -115,6 +115,7 @@ import {
   type WebAppPreviewResolution,
   type WebAppVerificationSummary,
 } from './web-app-profile.js';
+import { conventionalBatchTitle, conventionalTitle } from './conventional-commits.js';
 
 async function refreshSessionWorktree(
   session: SessionContext,
@@ -132,7 +133,8 @@ const MAX_DIFF_CHARS = 10_000;
 
 /**
  * Build a StepCost entry from an AgentResult.
- * Uses parsed cost/tokens if available, otherwise estimates from output length.
+ * Uses parsed cost/tokens if available. Output-length token estimates remain
+ * explicitly estimated and are never priced as though they were measured.
  */
 function buildStepCost(
   step: string,
@@ -140,29 +142,45 @@ function buildStepCost(
   agentResult: AgentResult,
   config: Config,
 ): StepCost {
-  const model = agentResult.model || config.model;
-  if (agentResult.costUsd != null && agentResult.inputTokens != null && agentResult.outputTokens != null) {
+  const model = agentResult.model || 'unknown';
+  if (agentResult.inputTokens != null && agentResult.outputTokens != null) {
+    const estimatedCost = agentResult.costUsd ?? estimateCost(
+      model,
+      agentResult.inputTokens,
+      agentResult.outputTokens,
+      config.pricing,
+    );
     return {
       step,
       issueNum,
       model,
       input_tokens: agentResult.inputTokens,
       output_tokens: agentResult.outputTokens,
-      cost_usd: agentResult.costUsd,
+      cost_usd: estimatedCost,
+      token_source: 'reported',
+      cost_source: agentResult.costUsd != null
+        ? 'reported'
+        : (estimatedCost == null ? 'unmeasured' : 'priced'),
     };
   }
   // Fallback: estimate tokens from output length (chars / 4 ≈ tokens)
   const estimatedOutputTokens = Math.round(agentResult.output.length / 4);
   const estimatedInputTokens = Math.round(estimatedOutputTokens * 1.3);
-  const costUsd = estimateCost(model, estimatedInputTokens, estimatedOutputTokens, config.pricing);
   return {
     step,
     issueNum,
     model,
     input_tokens: estimatedInputTokens,
     output_tokens: estimatedOutputTokens,
-    cost_usd: costUsd,
+    cost_usd: agentResult.costUsd ?? null,
+    token_source: 'estimated',
+    cost_source: agentResult.costUsd != null ? 'reported' : 'unmeasured',
   };
+}
+
+function sumStepCosts(stepCosts: StepCost[]): number | null {
+  if (stepCosts.some((step) => step.cost_usd == null)) return null;
+  return stepCosts.reduce((sum, step) => sum + (step.cost_usd ?? 0), 0);
 }
 
 function agentForStep(config: Config, step: PipelineStepName): Pick<AgentOptions, 'agent' | 'model'> {
@@ -495,6 +513,8 @@ export type PipelineResumeStage = 'implementation' | 'verification' | 'clarifica
 
 export type PipelineOptions = {
   epicContext?: EpicPromptContext;
+  /** Labels from the source issue, used to derive release-safe commit and PR titles. */
+  issueLabels?: string[];
   /** Abort the active agent stage when the owning run receives a signal. */
   signal?: AbortSignal;
   resumeContext?: string;
@@ -652,10 +672,12 @@ function statusForPauseRequest(request: PauseRequest): HumanFeedbackSessionStatu
   return 'human_input_requested';
 }
 
-function labelSessionState(config: Config, issueNum: number, status: HumanFeedbackSessionStatus): void {
+function labelSessionState(config: Config, issueNum: number, status: HumanFeedbackSessionStatus): boolean {
+  let updated = true;
   for (const change of githubLabelChangesForStatus(status, config.labelReady)) {
-    labelIssue(config.repo, issueNum, change.add, change.remove);
+    if (!labelIssue(config.repo, issueNum, change.add, change.remove)) updated = false;
   }
+  return updated;
 }
 
 function writeQaChecklistArtifact(args: {
@@ -776,7 +798,9 @@ async function pauseSessionForRequest(input: PauseSessionInput): Promise<Pipelin
   });
 
   if (!config.dryRun) {
-    labelSessionState(config, issueNum, waitingStatus);
+    if (!labelSessionState(config, issueNum, waitingStatus)) {
+      log.error(`Issue #${issueNum} was paused, but its GitHub labels could not be updated to ${waitingStatus}`);
+    }
     if (classification === 'new_scope') {
       commentIssue(config.repo, issueNum, formatNewScopeComment({
         summary: request.summary ?? request.reason,
@@ -944,8 +968,11 @@ async function pauseSessionForAutomationPolicy(input: {
   });
 
   if (!input.config.dryRun) {
-    labelIssue(input.config.repo, input.issueNum, 'needs-human-input', 'in-progress');
-    labelIssue(input.config.repo, input.issueNum, 'needs-human-input', input.config.labelReady);
+    const removedInProgress = labelIssue(input.config.repo, input.issueNum, 'needs-human-input', 'in-progress');
+    const removedReady = labelIssue(input.config.repo, input.issueNum, 'needs-human-input', input.config.labelReady);
+    if (!removedInProgress || !removedReady) {
+      log.error(`Issue #${input.issueNum} was paused by policy, but its needs-human-input labels could not be fully updated`);
+    }
     commentIssue(input.config.repo, input.issueNum, formatAutomationPolicyComment(input.decision));
   }
 
@@ -1429,9 +1456,17 @@ export async function processIssue(
   });
   log.step('Step 1: Updating issue status');
   if (!config.dryRun) {
-    updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'In progress');
-    labelIssue(config.repo, issueNum, 'in-progress', config.labelReady);
-    assignIssue(config.repo, issueNum, '@me');
+    if (!updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'In progress')) {
+      log.warn(`Could not update project status for issue #${issueNum} to In progress`);
+    }
+    if (!labelIssue(config.repo, issueNum, 'in-progress', config.labelReady)) {
+      log.error(`Could not move issue #${issueNum} to in-progress; aborting before implementation`);
+      recordSessionIssue(session, issueNum, { status: 'failure', stage: 'status', failureReason: 'permanent' });
+      return failureResult(issueNum, title, startTime, 'permanent');
+    }
+    if (!assignIssue(config.repo, issueNum, '@me')) {
+      log.warn(`Issue #${issueNum} moved to in-progress but could not be assigned`);
+    }
   } else {
     log.dry('Would update issue status to in-progress');
   }
@@ -1557,7 +1592,7 @@ export async function processIssue(
   // agent from burning through every remaining stage before the cap is noticed.
   const pauseIfOverBudget = async (partial: PauseSessionPartial = {}): Promise<PipelineResult | null> => {
     if (config.dryRun) return null;
-    const issueCostUsd = stepCosts.reduce((sum, step) => sum + step.cost_usd, 0);
+    const issueCostUsd = sumStepCosts(stepCosts);
     const costDecision = evaluateCostPolicy(config, { issueNum, title, issueCostUsd, sessionCostUsd: issueCostUsd });
     const runtimeDecision = evaluateRuntimePolicy(config, Date.now() - startTime);
     const blocked = !decisionAllowed(costDecision)
@@ -1798,6 +1833,7 @@ export async function processIssue(
       issueNum,
       title,
       body,
+      labels: pipelineOptions.issueLabels,
       comments: issueComments.length > 0 ? issueComments : undefined,
       planContent: plan.implementation || undefined,
       ...epicOption,
@@ -1841,7 +1877,10 @@ export async function processIssue(
     if (implResult.exitCode === 0) {
       autoCommittedPaths = autoCommitDirtyWorktree(
         worktreePath,
-        `feat: implement issue #${issueNum} - ${title}`,
+        conventionalTitle(
+          { title, labels: pipelineOptions.issueLabels },
+          `(closes #${issueNum})`,
+        ),
       );
     } else if (!implementationAgentFailure && !isTransientError(implResult.output)) {
       // Permanent failures keep a wip commit so the worktree is preserved for
@@ -1877,7 +1916,9 @@ export async function processIssue(
         return failureResult(issueNum, title, startTime, 'transient');
       }
       log.error(`Implementation failed for issue #${issueNum}`);
-      labelIssue(config.repo, issueNum, 'failed', 'in-progress');
+      if (!labelIssue(config.repo, issueNum, 'failed', 'in-progress')) {
+        log.error(`Implementation failed and issue #${issueNum} could not be labeled failed`);
+      }
       commentIssue(config.repo, issueNum, 'Agent loop failed during implementation. See logs for details.');
       writeRecoverableCrashMarker(new Error('Implementation failed after writing commits'), 'implement');
       if (!quickWorktree) {
@@ -2542,7 +2583,7 @@ export async function processIssue(
   }
 
   const duration = Math.round((Date.now() - startTime) / 1000);
-  const issueCostUsd = stepCosts.reduce((sum, step) => sum + step.cost_usd, 0);
+  const issueCostUsd = sumStepCosts(stepCosts);
   const costDecision = evaluateCostPolicy(config, {
     issueNum,
     title,
@@ -2711,7 +2752,10 @@ export async function processIssue(
         repo: config.repo,
         base: prBase,
         head: worktreeBranch,
-        title: `feat: ${title} (closes #${issueNum})`,
+        title: conventionalTitle(
+          { title, labels: pipelineOptions.issueLabels },
+          `(closes #${issueNum})`,
+        ),
         body: prBody,
         cwd: worktreePath,
       });
@@ -2726,7 +2770,9 @@ export async function processIssue(
         stage: 'pr',
         message: err instanceof Error ? err.message : String(err),
       });
-      labelIssue(config.repo, issueNum, 'failed', 'in-progress');
+      if (!labelIssue(config.repo, issueNum, 'failed', 'in-progress')) {
+        log.error(`PR creation failed and issue #${issueNum} could not be labeled failed`);
+      }
       commentIssue(config.repo, issueNum, `Agent loop failed: could not create PR. Branch: ${worktreeBranch}`);
       writeRecoverableCrashMarker(err, 'pr');
       log.warn(`Worktree preserved at ${worktreePath} — use "alpha-loop resume --issue ${issueNum}" to retry`);
@@ -2871,6 +2917,7 @@ export async function processIssue(
   currentStep = 'status';
   recordSessionStage(session, 'status');
   log.step('Step 10: Updating issue status');
+  let workflowStatusSucceeded = true;
   if (config.dryRun) {
     log.dry('Would update issue status to in-review');
   } else if (quickWorktree) {
@@ -2882,8 +2929,13 @@ export async function processIssue(
     );
   } else {
     const testsStatus = testsPassing ? 'PASSING' : 'FAILING';
-    updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'In Review');
-    labelIssue(config.repo, issueNum, 'in-review', 'in-progress');
+    if (!updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'In Review')) {
+      log.warn(`Could not update project status for issue #${issueNum} to In Review`);
+    }
+    workflowStatusSucceeded = labelIssue(config.repo, issueNum, 'in-review', 'in-progress');
+    if (!workflowStatusSucceeded) {
+      log.error(`Could not move issue #${issueNum} to in-review`);
+    }
     commentIssue(config.repo, issueNum,
       `Automated implementation complete.\n\n**PR**: ${prUrl ?? 'N/A'}\n**Tests**: ${testsStatus}\n**Review**: Attached to PR body.\n\n---\n*Processed by alpha-loop in ${duration}s*`,
     );
@@ -2926,15 +2978,19 @@ export async function processIssue(
   if (config.autoMerge && !config.dryRun && prUrl) {
     if (!testsPassing) {
       log.warn('Skipping auto-merge: tests are not passing');
+    } else if (!workflowStatusSucceeded) {
+      log.warn('Skipping auto-merge: the issue workflow status could not be updated');
     } else {
       log.step('Step 11: Auto-merging PR');
       currentStep = 'merge';
       recordSessionStage(session, 'merge');
       try {
-        mergePR(config.repo, worktreeBranch);
-        mergeSucceeded = true;
-
-        await refreshSessionWorktree(session, config, projectDir);
+        mergeSucceeded = await mergePR(config.repo, worktreeBranch, 'squash', config.mergeGate);
+        if (mergeSucceeded) {
+          await refreshSessionWorktree(session, config, projectDir);
+        } else {
+          log.warn(`Auto-merge failed: no merge was completed for branch ${worktreeBranch}`);
+        }
       } catch (err) {
         log.warn(`Auto-merge failed: ${err}`);
       }
@@ -2981,10 +3037,12 @@ export async function processIssue(
     });
   }
 
+  const mergeExpectationMet = !config.autoMerge || config.dryRun || !prUrl || mergeSucceeded;
+  const pipelineSucceeded = testsPassing && workflowStatusSucceeded && mergeExpectationMet;
   const result: PipelineResult = {
     issueNum,
     title,
-    status: testsPassing ? 'success' : 'failure',
+    status: pipelineSucceeded ? 'success' : 'failure',
     prUrl,
     testsPassing,
     verifyPassing,
@@ -3009,7 +3067,11 @@ export async function processIssue(
     log.dry(`Would save session result for issue #${issueNum}`);
   }
 
-  log.success(`Issue #${issueNum} processed in ${duration}s`);
+  if (pipelineSucceeded) {
+    log.success(`Issue #${issueNum} processed in ${duration}s`);
+  } else {
+    log.warn(`Issue #${issueNum} finished with failures in ${duration}s`);
+  }
   if (prUrl) log.info(`PR: ${prUrl}`);
 
   return result;
@@ -3027,7 +3089,7 @@ export async function processIssue(
  * After the batch completes, each issue is individually updated with labels, comments, and PR.
  */
 export async function processBatch(
-  issues: Array<{ number: number; title: string; body: string }>,
+  issues: Array<{ number: number; title: string; body: string; labels?: string[] }>,
   config: Config,
   session: SessionContext,
   options: PipelineOptions = {},
@@ -3061,10 +3123,22 @@ export async function processBatch(
   recordSessionStage(session, 'status');
   log.step('Batch Step 1: Updating issue statuses');
   if (!config.dryRun) {
+    let workflowTransitionFailed = false;
     for (const issue of issues) {
-      updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In progress');
-      labelIssue(config.repo, issue.number, 'in-progress', config.labelReady);
-      assignIssue(config.repo, issue.number, '@me');
+      if (!updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In progress')) {
+        log.warn(`Could not update project status for issue #${issue.number} to In progress`);
+      }
+      if (!labelIssue(config.repo, issue.number, 'in-progress', config.labelReady)) {
+        log.error(`Could not move issue #${issue.number} to in-progress`);
+        workflowTransitionFailed = true;
+      }
+      if (!assignIssue(config.repo, issue.number, '@me')) {
+        log.warn(`Issue #${issue.number} could not be assigned`);
+      }
+    }
+    if (workflowTransitionFailed) {
+      log.error('Batch aborted before implementation because one or more issues could not move to in-progress');
+      return issues.map((issue) => failureResult(issue.number, issue.title, startTime, 'permanent'));
     }
   }
 
@@ -3211,6 +3285,7 @@ export async function processBatch(
     issueNum: i.number,
     title: i.title,
     body: i.body,
+    labels: i.labels,
     comments: issueComments.get(i.number)?.map((c) => ({
       author: c.author,
       body: c.body,
@@ -3369,7 +3444,9 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
       }
       log.error('Batch implementation failed');
       for (const issue of issues) {
-        labelIssue(config.repo, issue.number, 'failed', 'in-progress');
+        if (!labelIssue(config.repo, issue.number, 'failed', 'in-progress')) {
+          log.error(`Batch implementation failed and issue #${issue.number} could not be labeled failed`);
+        }
         commentIssue(config.repo, issue.number, 'Agent loop failed during batch implementation. See logs.');
       }
       const cleanup = await cleanupWorktree({ issueNum: issues[0].number, projectDir, autoCleanup: config.autoCleanup, preserveIfCommits: true });
@@ -3389,7 +3466,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
     const issueRefs = issues.map((i) => `#${i.number}`).join(', ');
     autoCommittedPaths = autoCommitDirtyWorktree(
       worktreePath,
-      `feat: batch implement issues ${issueRefs}`,
+      conventionalBatchTitle(issues, `batch implement issues ${issueRefs}`),
     );
 
     stepsCompleted.push('implement');
@@ -3660,11 +3737,13 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
 
   const duration = Math.round((Date.now() - startTime) / 1000);
   const perIssueDuration = Math.round(duration / issues.length);
-  const batchCostUsd = stepCosts.reduce((sum, step) => sum + step.cost_usd, 0);
+  const batchCostUsd = sumStepCosts(stepCosts);
   const costDecision = evaluateCostPolicy(config, {
     issueNum: issues[0]?.number,
     title: issues[0]?.title,
-    issueCostUsd: issues.length > 0 ? batchCostUsd / issues.length : batchCostUsd,
+    issueCostUsd: batchCostUsd == null
+      ? null
+      : (issues.length > 0 ? batchCostUsd / issues.length : batchCostUsd),
     sessionCostUsd: batchCostUsd,
   });
   if (!decisionAllowed(costDecision)) {
@@ -3673,7 +3752,9 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
       const issueDecision = evaluateCostPolicy(config, {
         issueNum: issue.number,
         title: issue.title,
-        issueCostUsd: issues.length > 0 ? batchCostUsd / issues.length : batchCostUsd,
+        issueCostUsd: batchCostUsd == null
+          ? null
+          : (issues.length > 0 ? batchCostUsd / issues.length : batchCostUsd),
         sessionCostUsd: batchCostUsd,
       });
       results.push(await pauseSessionForAutomationPolicy({
@@ -3795,7 +3876,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
         repo: config.repo,
         base: prBase,
         head: worktreeBranch,
-        title: `feat: batch implementation (${issueRefs})`,
+        title: conventionalBatchTitle(issues, `batch implementation (${issueRefs})`),
         body: prBody,
         cwd: worktreePath,
       });
@@ -3813,7 +3894,9 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
         message: err instanceof Error ? err.message : String(err),
       });
       for (const issue of issues) {
-        labelIssue(config.repo, issue.number, 'failed', 'in-progress');
+        if (!labelIssue(config.repo, issue.number, 'failed', 'in-progress')) {
+          log.error(`Batch PR creation failed and issue #${issue.number} could not be labeled failed`);
+        }
         commentIssue(config.repo, issue.number, `Agent loop failed: could not create PR. Branch: ${worktreeBranch}`);
       }
       log.warn(`Worktree preserved at ${worktreePath} — use "alpha-loop resume" to retry`);
@@ -3827,10 +3910,16 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
   const results: PipelineResult[] = [];
 
   for (const issue of issues) {
+    let workflowStatusSucceeded = true;
     if (!config.dryRun) {
       const testsStatus = testsPassing ? 'PASSING' : 'FAILING';
-      updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In Review');
-      labelIssue(config.repo, issue.number, 'in-review', 'in-progress');
+      if (!updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In Review')) {
+        log.warn(`Could not update project status for issue #${issue.number} to In Review`);
+      }
+      workflowStatusSucceeded = labelIssue(config.repo, issue.number, 'in-review', 'in-progress');
+      if (!workflowStatusSucceeded) {
+        log.error(`Could not move issue #${issue.number} to in-review`);
+      }
       commentIssue(config.repo, issue.number,
         `Automated batch implementation complete.\n\n**PR**: ${prUrl ?? 'N/A'}\n**Tests**: ${testsStatus}\n**Batch**: ${issues.length} issues processed together\n\n---\n*Processed by alpha-loop batch mode in ${duration}s total*`,
       );
@@ -3839,7 +3928,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
     const result: PipelineResult = {
       issueNum: issue.number,
       title: issue.title,
-      status: testsPassing ? 'success' : 'failure',
+      status: testsPassing && workflowStatusSucceeded ? 'success' : 'failure',
       prUrl,
       testsPassing,
       verifyPassing: true,
@@ -3862,7 +3951,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
       try {
         const issueScoreResult: PipelineResultForScores = {
           issueNum: issue.number,
-          status: testsPassing ? 'success' : 'failure',
+          status: result.status === 'success' ? 'success' : 'failure',
           testsPassing,
           verifyPassing: true,
           verifySkipped: true,
@@ -3875,7 +3964,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
         writeTraceMetadata(session.name, issue.number, {
           issueNum: issue.number,
           title: issue.title,
-          status: testsPassing ? 'success' : 'failure',
+          status: result.status === 'success' ? 'success' : 'failure',
           duration: perIssueDuration,
           retries: 0,
           testsPassing,
@@ -3894,7 +3983,11 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
       }
     }
 
-    log.success(`Issue #${issue.number} updated`);
+    if (workflowStatusSucceeded) {
+      log.success(`Issue #${issue.number} updated`);
+    } else {
+      log.warn(`Issue #${issue.number} was not fully updated`);
+    }
   }
 
   // Write aggregate scores and costs
@@ -3936,15 +4029,30 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
   if (config.autoMerge && !config.dryRun && prUrl) {
     if (!testsPassing) {
       log.warn('Skipping auto-merge: tests are not passing');
+    } else if (results.some((result) => result.status !== 'success')) {
+      log.warn('Skipping auto-merge: one or more issue workflow statuses could not be updated');
     } else {
       log.step('Batch Step 10: Auto-merging PR');
       recordSessionStage(session, 'merge');
       try {
-        mergePR(config.repo, worktreeBranch);
-        mergeSucceeded = true;
-        await refreshSessionWorktree(session, config, projectDir);
+        mergeSucceeded = await mergePR(config.repo, worktreeBranch, 'squash', config.mergeGate);
+        if (mergeSucceeded) {
+          await refreshSessionWorktree(session, config, projectDir);
+        } else {
+          log.warn(`Auto-merge failed: no merge was completed for branch ${worktreeBranch}`);
+        }
       } catch (err) {
         log.warn(`Auto-merge failed: ${err}`);
+      }
+    }
+  }
+
+  if (config.autoMerge && !config.dryRun && prUrl && !mergeSucceeded) {
+    for (const result of results) {
+      if (result.status === 'success') {
+        result.status = 'failure';
+        result.failureReason = 'permanent';
+        saveResult(session, result);
       }
     }
   }
@@ -3983,7 +4091,12 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
   }
 
   const successCount = results.filter((r) => r.status === 'success').length;
-  log.success(`Batch complete: ${successCount}/${issues.length} issues succeeded in ${duration}s`);
+  const batchSummary = `Batch complete: ${successCount}/${issues.length} issues succeeded in ${duration}s`;
+  if (successCount === issues.length) {
+    log.success(batchSummary);
+  } else {
+    log.warn(batchSummary);
+  }
   if (prUrl) log.info(`PR: ${prUrl}`);
 
   return results;
@@ -3991,7 +4104,7 @@ Do NOT redo work that is already committed. Build on top of existing progress.\n
 
 export type QuickFinalizeOptions = {
   /** Issues that were implemented on the shared worktree, in processing order. */
-  issues: Array<{ number: number; title: string }>;
+  issues: Array<{ number: number; title: string; labels?: string[] }>;
   config: Config;
   session: SessionContext;
   worktreePath: string;
@@ -4149,8 +4262,8 @@ export async function finalizeQuickRun(options: QuickFinalizeOptions): Promise<Q
   const prBase = config.autoMerge ? session.branch : config.baseBranch;
   const issueNums = issues.map((issue) => `#${issue.number}`).join(', ');
   const prTitle = epicNum !== undefined
-    ? `feat: quick session for epic #${epicNum} (${issueNums})`
-    : `feat: quick session (${issueNums})`;
+    ? conventionalBatchTitle(issues, `quick session for epic #${epicNum} (${issueNums})`)
+    : conventionalBatchTitle(issues, `quick session (${issueNums})`);
 
   let prUrl: string | undefined;
 
@@ -4158,25 +4271,40 @@ export async function finalizeQuickRun(options: QuickFinalizeOptions): Promise<Q
   // "deferred" note — the in-review transition happens here, gated on what
   // actually shipped. On failure the issues are labeled failed instead of
   // silently keeping stale claims.
-  const updateIssueOutcomes = (shipped: boolean): void => {
+  const updateIssueOutcomes = (shipped: boolean): boolean => {
+    let allUpdated = true;
     for (const issue of issues) {
       try {
         if (shipped) {
-          updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In Review');
-          labelIssue(config.repo, issue.number, 'in-review', 'in-progress');
-          commentIssue(config.repo, issue.number,
-            `Quick-mode finalize pass complete.\n\n**PR**: ${prUrl}\n**Tests**: PASSING\n**Review**: covered by the post-session holistic review on the session PR.`,
-          );
+          if (!updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'In Review')) {
+            log.warn(`Quick finalize: project status for issue #${issue.number} was not updated to In Review`);
+          }
+          if (labelIssue(config.repo, issue.number, 'in-review', 'in-progress')) {
+            commentIssue(config.repo, issue.number,
+              `Quick-mode finalize pass complete.\n\n**PR**: ${prUrl}\n**Tests**: PASSING\n**Review**: covered by the post-session holistic review on the session PR.`,
+            );
+          } else {
+            allUpdated = false;
+            log.error(`Quick finalize: PR shipped, but issue #${issue.number} could not be moved to in-review`);
+            commentIssue(config.repo, issue.number,
+              `Quick-mode PR shipped, but Alpha Loop could not update this issue's workflow label.\n\n**PR**: ${prUrl}\n**Tests**: PASSING`,
+            );
+          }
         } else {
-          labelIssue(config.repo, issue.number, 'failed', 'in-progress');
+          if (!labelIssue(config.repo, issue.number, 'failed', 'in-progress')) {
+            allUpdated = false;
+            log.error(`Quick finalize: issue #${issue.number} did not ship and could not be labeled failed`);
+          }
           commentIssue(config.repo, issue.number,
             `Quick-mode finalize pass did not ship this issue.\n\n**Tests**: ${testsPassing ? 'PASSING' : 'FAILING'}\n**PR**: ${prUrl ?? 'not created'} (unmerged)\n\nThe implementation commits are preserved on \`${worktreeBranch}\` — recover with \`alpha-loop resume\` or re-run the epic.`,
           );
         }
       } catch (err) {
+        allUpdated = false;
         log.warn(`Quick finalize: could not update issue #${issue.number} status: ${err instanceof Error ? err.message : err}`);
       }
     }
+    return allUpdated;
   };
 
   try {
@@ -4193,7 +4321,9 @@ export async function finalizeQuickRun(options: QuickFinalizeOptions): Promise<Q
   } catch (err) {
     log.error(`Failed to create quick-mode PR: ${err instanceof Error ? err.message : err}`);
     log.warn(`Worktree preserved at ${worktreePath} — branch ${worktreeBranch} holds all quick-mode commits`);
-    updateIssueOutcomes(false);
+    if (!updateIssueOutcomes(false)) {
+      log.error('Quick finalize: one or more failed issue outcomes could not be recorded');
+    }
     return { testsPassing, testOutput, merged: false };
   }
 
@@ -4202,9 +4332,12 @@ export async function finalizeQuickRun(options: QuickFinalizeOptions): Promise<Q
     log.warn('Skipping quick PR merge: tests are not passing — PR left open for manual review');
   } else if (config.autoMerge) {
     try {
-      mergePR(config.repo, worktreeBranch);
-      merged = true;
-      await refreshSessionWorktree(session, config, projectDir);
+      merged = await mergePR(config.repo, worktreeBranch, 'squash', config.mergeGate);
+      if (merged) {
+        await refreshSessionWorktree(session, config, projectDir);
+      } else {
+        log.warn(`Quick PR auto-merge failed: no merge was completed for branch ${worktreeBranch}`);
+      }
     } catch (err) {
       log.warn(`Quick PR auto-merge failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -4212,7 +4345,9 @@ export async function finalizeQuickRun(options: QuickFinalizeOptions): Promise<Q
   // With auto-merge off, a passing PR to base IS the shipped state — the
   // human merges it. With auto-merge on, only an actual merge counts.
   const shipped = merged || (!config.autoMerge && testsPassing && prUrl !== undefined);
-  updateIssueOutcomes(shipped);
+  if (!updateIssueOutcomes(shipped)) {
+    log.error('Quick finalize: one or more issue outcomes could not be recorded');
+  }
 
   // Post-merge bookkeeping must never throw out of this function: the caller
   // treats a throw as "nothing shipped" and demotes results — wrong once the
@@ -4267,9 +4402,13 @@ function failureResult(
  */
 function requeueIssue(config: Config, issueNum: number): void {
   if (config.dryRun) return;
-  labelIssue(config.repo, issueNum, config.labelReady, 'in-progress');
-  updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'Todo');
-  log.info(`Issue #${issueNum} re-queued for next run`);
+  const labeled = labelIssue(config.repo, issueNum, config.labelReady, 'in-progress');
+  const projectUpdated = updateProjectStatus(config.repo, config.project, config.repoOwner, issueNum, 'Todo');
+  if (labeled && projectUpdated) {
+    log.info(`Issue #${issueNum} re-queued for next run`);
+  } else {
+    log.warn(`Issue #${issueNum} could not be fully re-queued for the next run`);
+  }
 }
 
 function loadFileIfExists(filePath: string): string | null {
