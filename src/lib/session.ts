@@ -325,6 +325,21 @@ export type CreateSessionOptions = {
   slugOverride?: string;
 };
 
+export type SessionWorktreePreparation = {
+  /** Commit message used when preparation staged generated files. */
+  commitMessage: string;
+  /** Worktree-relative generated paths that preparation validated and staged. */
+  paths: string[];
+};
+
+export type EnsureSessionWorktreeOptions = {
+  createDraftPr?: boolean;
+  /** Runs after checkout setup but before the session branch is pushed or its PR is opened. */
+  prepare?: (
+    worktreePath: string,
+  ) => SessionWorktreePreparation | void | Promise<SessionWorktreePreparation | void>;
+};
+
 const RESUMABLE_STATUSES = new Set<SessionStatus>([
   'running',
   'human_input_requested',
@@ -1394,7 +1409,7 @@ export function createVerifySession(config: Config, epicNum: number): SessionCon
 export async function ensureSessionWorktree(
   session: SessionContext,
   config: Config,
-  options: { createDraftPr?: boolean } = {},
+  options: EnsureSessionWorktreeOptions = {},
 ): Promise<string | null> {
   if (config.dryRun || session.branch === config.baseBranch) return null;
   if (session.worktreePath) return session.worktreePath;
@@ -1425,6 +1440,15 @@ export async function ensureSessionWorktree(
     skipInstall: config.skipInstall,
     setupCommand: config.webApp?.setupCommand || config.setupCommand,
   });
+
+  if (config.autoMerge && remoteExists) {
+    const reconciled = withFileLockSync(gitLockPath(projectDir),
+      () => reconcileSessionBranchWithRemote(session.branch, worktree.path));
+    if (!reconciled) {
+      throw new Error(`Failed to reconcile existing session branch ${session.branch} before preparation`);
+    }
+  }
+
   if (config.autoMerge && !remoteExists) {
     withFileLockSync(gitLockPath(projectDir), () => {
       if (worktree.resumed) {
@@ -1436,7 +1460,45 @@ export async function ensureSessionWorktree(
           throw new Error(`Failed to reset stale session branch ${session.branch}: ${reset.stderr}`);
         }
       }
-      exec(`git commit --allow-empty -m ${shellQuote(`chore: start session ${session.name}`)}`, { cwd: worktree.path });
+    });
+  }
+
+  // From here this run owns the checkout, so a failed preparation is still
+  // cleaned up. A refused reset above is never cached: a retry must not skip the
+  // ownership checks, nor the caller's finally block clean up that checkout.
+  session.worktreePath = worktree.path;
+
+  const preparation = await options.prepare?.(worktree.path);
+  const preparationPaths = Array.from(new Set(
+    preparation?.paths.map((preparedPath) => preparedPath.trim()).filter(Boolean) ?? [],
+  ));
+  let preparedChanges = false;
+  if (preparationPaths.length > 0) {
+    const pathspecs = preparationPaths.map((preparedPath) => shellQuote(preparedPath)).join(' ');
+    const preparedDiff = exec(`git diff --cached --quiet -- ${pathspecs}`, { cwd: worktree.path });
+    preparedChanges = preparedDiff.exitCode !== 0;
+    if (preparedChanges) {
+      const commitResult = withFileLockSync(gitLockPath(projectDir), () => exec(
+        `git commit -m ${shellQuote(preparation?.commitMessage ?? `chore: prepare session ${session.name}`)} -- ${pathspecs}`,
+        { cwd: worktree.path },
+      ));
+      if (commitResult.exitCode !== 0) {
+        throw new Error(`Failed to commit prepared session files: ${commitResult.stderr || commitResult.stdout}`);
+      }
+    }
+  }
+
+  if (config.autoMerge && !remoteExists) {
+    withFileLockSync(gitLockPath(projectDir), () => {
+      if (!preparedChanges) {
+        const startCommit = exec(
+          `git commit --allow-empty -m ${shellQuote(`chore: start session ${session.name}`)}`,
+          { cwd: worktree.path },
+        );
+        if (startCommit.exitCode !== 0) {
+          throw new Error(`Failed to create initial session commit: ${startCommit.stderr || startCommit.stdout}`);
+        }
+      }
       const pushResult = exec(`git push origin ${shellQuote(session.branch)}`, { cwd: worktree.path });
       if (pushResult.exitCode !== 0) {
         throw new Error(`Failed to push session branch ${session.branch}: ${pushResult.stderr}`);
@@ -1469,13 +1531,17 @@ export async function ensureSessionWorktree(
         log.warn('Could not create draft session PR — will create during finalization');
       }
     }
+  } else if (config.autoMerge && preparedChanges) {
+    const pushResult = withFileLockSync(gitLockPath(projectDir),
+      () => exec(`git push origin ${shellQuote(session.branch)}`, { cwd: worktree.path }));
+    if (pushResult.exitCode !== 0) {
+      throw new Error(`Failed to push prepared session files to ${session.branch}: ${pushResult.stderr}`);
+    }
+    log.success(`Updated session branch preparation: ${session.branch}`);
   } else if (config.autoMerge) {
     log.info(`Session branch already exists: ${session.branch}`);
   }
 
-  // Cache only successful setup: a refused reset must not let a retry skip
-  // ownership checks or let the caller's finally block clean up this checkout.
-  session.worktreePath = worktree.path;
   return worktree.path;
 }
 

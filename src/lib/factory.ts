@@ -343,8 +343,8 @@ export function createDefaultFactoryActions(
       return result.passed;
     },
     prepare: async () => {
-      const { prepareCoordinatorCheckout } = await import('../commands/run.js');
-      await prepareCoordinatorCheckout(config);
+      const { warnIfProjectContextStale } = await import('../commands/run.js');
+      warnIfProjectContextStale(config);
     },
     defaultBranch: (() => {
       let cached: string | null | undefined;

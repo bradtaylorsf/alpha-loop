@@ -366,8 +366,13 @@ A blocker is asked once per key and is not repeated while the question is still 
   during setup; a previously granted boolean alone cannot detect a lease lost while waiting.
 - **Single writer.** Workers never write `inbox.md` or `questions.md`. They return results as JSON,
   and the supervisor writes both files atomically, re-reading them first so your edits are kept.
-- **Workers skip shared setup.** Asset sync, context refresh and preflight run once in the supervisor,
-  never in N workers at the same time.
+- **Workers skip shared setup.** Preflight runs once in the supervisor. Generated files (agent assets,
+  project context) are never written by the factory: not to the shared checkout, and not by workers,
+  because parallel session PRs would all conflict on them. If project context is stale the supervisor
+  warns and continues; run `alpha-loop scan` and merge the result into the base branch to refresh it.
+- **Issue PRs pass the merge gate.** Each issue PR merges into its session branch only after its GitHub
+  checks pass (`merge_gate`), so CI must run on pull requests into `session/**` branches, or set
+  `merge_gate.require_checks: false`.
 - **Shutdown.** SIGINT/SIGTERM stops dispatch, sends SIGTERM to workers, waits 60 s, then sends SIGKILL
   to any still running, and releases their leases and the supervisor lease. A second SIGINT sends
   SIGKILL immediately. An interrupted PM idea goes back to pending. Interrupted developer workers are
