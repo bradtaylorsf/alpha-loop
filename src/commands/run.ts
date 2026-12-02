@@ -9,8 +9,9 @@ import { exec, shellQuote } from '../lib/shell.js';
 import { loadConfig, assertSafeShellArg, resolveStepConfig, type Config } from '../lib/config.js';
 import {
   pollIssues, listMilestones, listEpics, getEpicSubIssues, getIssueWithComments,
-  getMergedPRForIssue, updateEpicChecklist, commentIssue, closeIssue, labelIssue,
-  type Milestone, type Issue,
+  getMergedPRForIssue, getMergedPRMetadata, resolveCommitSha,
+  updateEpicChecklist, commentIssue, closeIssue, labelIssue,
+  type Milestone, type Issue, type MergedPullRequestMetadata,
 } from '../lib/github.js';
 import { buildEpicSummary, parseSubIssues } from '../lib/epics.js';
 import { verifyEpic } from '../lib/verify-epic.js';
@@ -18,17 +19,21 @@ import { processIssue, processBatch, finalizeQuickRun, runFullSuiteGate } from '
 import { isChangedTestScopeEnabled } from '../lib/testing.js';
 import {
   createSession,
+  createVerifySession,
   ensureSessionWorktree,
   finalizeSession,
   recordSessionBackgroundTaskError,
   recordSessionError,
   recordSessionIssue,
   recordSessionPolicyDecision,
+  recordEpicVerificationAudit,
   saveResult,
   transitionHumanFeedbackSessionStatus,
   recordSessionCleanup,
   transitionSessionStatus,
   updateSessionManifest,
+  writeEpicVerificationAuditArtifact,
+  type EpicVerificationAudit,
   type SessionContext,
   type SessionStage,
   type SessionStatus,
@@ -49,9 +54,9 @@ import { saveCapturedCase, detectFailureStep } from '../lib/eval.js';
 import { readGateResult, formatGateFindings } from '../lib/pipeline.js';
 import { spawnAgent } from '../lib/agent.js';
 import { buildSessionReviewPrompt, type EpicPromptContext } from '../lib/prompts.js';
-import { writeTraceToSubdir } from '../lib/traces.js';
+import { runDir, writeTraceToSubdir } from '../lib/traces.js';
 import { validateGeneratedMarkdownForCommit } from '../lib/scan-validation.js';
-import { closeSync, openSync, readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { validateIssueQueue, printValidationReport, commentOnIncompleteIssues, parseDependencies, type ValidationReport } from '../lib/validation.js';
 import { hasLabel } from '../lib/labels.js';
 import { emitLifecycleEvent } from '../lib/events.js';
@@ -339,7 +344,9 @@ async function pauseIssueForAutomationPolicy(args: {
   });
 
   if (!args.config.dryRun) {
-    labelIssue(args.config.repo, args.issue.number, 'needs-human-input', args.config.labelReady);
+    if (!labelIssue(args.config.repo, args.issue.number, 'needs-human-input', args.config.labelReady)) {
+      log.error(`Could not label issue #${args.issue.number} needs-human-input`);
+    }
     commentIssue(args.config.repo, args.issue.number, formatAutomationPolicyComment(args.decision));
   } else {
     log.dry(`Would label issue #${args.issue.number} needs-human-input and comment with automation policy reason`);
@@ -674,6 +681,7 @@ async function runEpicVerificationFlow(
   epicNum: number,
   config: Config,
   session: SessionContext | null,
+  options: { standalone?: boolean } = {},
 ): Promise<EpicVerificationFlowResult> {
   const epic = getIssueWithComments(config.repo, epicNum);
   if (!epic) {
@@ -703,23 +711,109 @@ async function runEpicVerificationFlow(
   }
 
   const subIssues: Issue[] = [];
-  const mergedPRUrls: Array<string | null> = [];
+  const mergedPRs: Array<MergedPullRequestMetadata | null> = [];
+  let unresolvedMergedPR: { issueNum: number; url: string } | null = null;
   for (const ref of refs) {
     const sub = getIssueWithComments(config.repo, ref.number);
     if (!sub) continue;
     subIssues.push(sub);
-    mergedPRUrls.push(getMergedPRForIssue(config.repo, ref.number));
+    const prUrl = getMergedPRForIssue(config.repo, ref.number);
+    if (!prUrl) {
+      mergedPRs.push(null);
+      continue;
+    }
+    const metadata = getMergedPRMetadata(config.repo, prUrl);
+    if (!metadata) {
+      unresolvedMergedPR ??= { issueNum: ref.number, url: prUrl };
+      mergedPRs.push(null);
+      continue;
+    }
+    mergedPRs.push(metadata);
   }
 
-  const logsDir = session?.logsDir
-    ?? join(process.cwd(), '.alpha-loop', 'sessions', `verify-${epicNum}-${Date.now()}`, 'logs');
+  const verificationSessionDir = session?.resultsDir
+    ?? join(process.cwd(), '.alpha-loop', 'sessions', `verify-${epicNum}-${Date.now()}`);
+  const logsDir = session?.logsDir ?? join(verificationSessionDir, 'logs');
 
   if (!session) {
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(logsDir, { recursive: true });
   }
 
-  const result = await verifyEpic({ epic, subIssues, mergedPRUrls }, config, logsDir);
+  // A standalone --verify-only run owns a dedicated verify session (status and
+  // verdict live in its manifest), but its audit stays the documented
+  // epic-verification.json artifact in that session's directory.
+  const persistAudit = (audit: EpicVerificationAudit): void => {
+    if (session && !options.standalone) {
+      const manifest = recordEpicVerificationAudit(session, audit);
+      if (!manifest) {
+        throw new Error(`Could not persist epic #${epicNum} verification audit in the session manifest`);
+      }
+      return;
+    }
+    const artifactPath = writeEpicVerificationAuditArtifact(verificationSessionDir, audit);
+    log.info(`Epic verification audit saved: ${artifactPath}`);
+  };
+
+  const pinnedRef = session?.branch ?? config.baseBranch;
+  const resolvedAt = new Date().toISOString();
+  const pinnedSha = resolveCommitSha(config.repo, pinnedRef);
+  const auditMergedPRs = subIssues.flatMap((issue, index) => {
+    const pr = mergedPRs[index];
+    return pr ? [{ issueNum: issue.number, url: pr.url, mergeCommitSha: pr.mergeCommitSha }] : [];
+  });
+  if (!pinnedSha) {
+    const message = `Could not resolve epic #${epicNum} verification ref '${pinnedRef}' to an immutable commit SHA`;
+    log.error(message);
+    persistAudit({
+      epicNumber: epicNum,
+      pinnedRef,
+      pinnedSha: null,
+      inspectedRef: null,
+      resolvedAt,
+      mergedPRs: auditMergedPRs,
+      verdict: 'unavailable',
+      verifiedAt: new Date().toISOString(),
+      agent: { resume: false, memoryMode: 'fresh' },
+      error: message,
+    });
+    return {
+      epicNumber: epicNum,
+      status: 'failure',
+      closedEpic: false,
+      failure: { code: 'epic-verification-failed', message, issueNum: epicNum, exitCode: 1 },
+    };
+  }
+
+  if (unresolvedMergedPR) {
+    const message = `Could not resolve the resulting merge commit for sub-issue #${unresolvedMergedPR.issueNum} PR ${unresolvedMergedPR.url}`;
+    log.error(message);
+    persistAudit({
+      epicNumber: epicNum,
+      pinnedRef,
+      pinnedSha,
+      inspectedRef: null,
+      resolvedAt,
+      mergedPRs: auditMergedPRs,
+      verdict: 'unavailable',
+      verifiedAt: new Date().toISOString(),
+      agent: { resume: false, memoryMode: 'fresh' },
+      error: message,
+    });
+    return {
+      epicNumber: epicNum,
+      status: 'failure',
+      closedEpic: false,
+      failure: { code: 'epic-verification-failed', message, issueNum: unresolvedMergedPR.issueNum, exitCode: 1 },
+    };
+  }
+
+  const result = await verifyEpic({
+    epic,
+    subIssues,
+    mergedPRs,
+    verificationTarget: { ref: pinnedRef, sha: pinnedSha, resolvedAt },
+  }, config, logsDir, session ? { telemetryDir: runDir(session.name) } : undefined);
+  persistAudit(result.audit);
 
   if (config.dryRun) {
     log.dry(`[verify-only] Would post comment on #${epicNum} (verdict=${result.verdict})`);
@@ -734,7 +828,22 @@ async function runEpicVerificationFlow(
 
   commentIssue(config.repo, epicNum, result.comment);
   if (result.verdict === 'pass') {
-    closeIssue(config.repo, epicNum, 'completed');
+    if (!closeIssue(config.repo, epicNum, 'completed')) {
+      const message = `Epic #${epicNum} passed verification but could not be closed`;
+      log.error(message);
+      return {
+        epicNumber: epicNum,
+        status: 'failure',
+        closedEpic: false,
+        verdict: result.verdict,
+        failure: {
+          code: 'epic-verification-failed',
+          message,
+          issueNum: epicNum,
+          exitCode: 1,
+        },
+      };
+    }
     log.success(`Epic #${epicNum} verified and closed`);
     return {
       epicNumber: epicNum,
@@ -743,7 +852,9 @@ async function runEpicVerificationFlow(
       verdict: result.verdict,
     };
   } else {
-    labelIssue(config.repo, epicNum, 'needs-human-input');
+    if (!labelIssue(config.repo, epicNum, 'needs-human-input')) {
+      log.error(`Epic #${epicNum} needs human review but could not be labeled needs-human-input`);
+    }
     log.warn(`Epic #${epicNum} needs human review: verdict=${result.verdict}`);
     return {
       epicNumber: epicNum,
@@ -1503,7 +1614,9 @@ async function executeSessionRun(
             for (const r of results) {
               if (r.status !== 'success' || isRecoveredRunResult(r)) continue;
               try {
-                updateEpicChecklist(config.repo, activeEpic, r.issueNum, true);
+                if (!updateEpicChecklist(config.repo, activeEpic, r.issueNum, true)) {
+                  throw new Error('GitHub rejected the epic body update');
+                }
                 markEpicChecklistItem(epicChecklist, epicPromptContext, r.issueNum, true);
               } catch (err) {
                 const message = `Epic #${activeEpic} checklist update failed for sub-issue #${r.issueNum}: ${err instanceof Error ? err.message : err}`;
@@ -1618,7 +1731,9 @@ async function executeSessionRun(
           // which would otherwise mutate the live epic body.
           if (activeEpic !== undefined && result.status === 'success' && !isRecoveredRunResult(result) && !config.dryRun) {
             try {
-              updateEpicChecklist(config.repo, activeEpic, issue.number, true);
+              if (!updateEpicChecklist(config.repo, activeEpic, issue.number, true)) {
+                throw new Error('GitHub rejected the epic body update');
+              }
               markEpicChecklistItem(epicChecklist, epicPromptContext, issue.number, true);
             } catch (err) {
               const message = `Epic #${activeEpic} checklist update failed for sub-issue #${issue.number}: ${err instanceof Error ? err.message : err}`;
@@ -1669,7 +1784,9 @@ async function executeSessionRun(
           if (activeEpic !== undefined && !config.dryRun) {
             for (const q of quickProcessed) {
               try {
-                updateEpicChecklist(config.repo, activeEpic, q.number, false);
+                if (!updateEpicChecklist(config.repo, activeEpic, q.number, false)) {
+                  throw new Error('GitHub rejected the epic body update');
+                }
                 markEpicChecklistItem(epicChecklist, epicPromptContext, q.number, false);
               } catch (err) {
                 log.warn(`Could not un-flip epic #${activeEpic} checklist for #${q.number}: ${err instanceof Error ? err.message : err}`);
@@ -3227,7 +3344,41 @@ export async function runCommand(options: RunOptions): Promise<void> {
         });
       }
       log.step(`Running verify-only pass for epic #${options.verifyOnly}`);
-      const verification = await runEpicVerificationFlow(options.verifyOnly, config, null);
+      const verifySession = config.dryRun ? null : createVerifySession(config, options.verifyOnly);
+      let verification: EpicVerificationFlowResult;
+      try {
+        verification = await runEpicVerificationFlow(options.verifyOnly, config, verifySession, { standalone: true });
+      } catch (err) {
+        if (verifySession) {
+          recordSessionError(verifySession, {
+            issueNum: options.verifyOnly,
+            stage: 'verify',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          transitionSessionStatus(verifySession, 'failed', 'failed', {
+            verification: {
+              epicNumber: options.verifyOnly,
+              status: 'failure',
+              verdict: null,
+              closedEpic: false,
+            },
+          });
+        }
+        throw err;
+      }
+      if (verifySession) {
+        const terminalStatus = verification.status === 'failure' ? 'failed' : 'completed';
+        transitionSessionStatus(verifySession, terminalStatus, terminalStatus, {
+          verification: {
+            epicNumber: options.verifyOnly,
+            status: verification.status,
+            verdict: verification.verdict === 'pass' || verification.verdict === 'partial' || verification.verdict === 'fail'
+              ? verification.verdict
+              : null,
+            closedEpic: verification.closedEpic,
+          },
+        });
+      }
       if (verification.failure?.exitCode !== undefined) {
         throw new CommandExitError({
           code: verification.failure.code,

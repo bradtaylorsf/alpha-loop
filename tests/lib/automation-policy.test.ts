@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   decisionAllowed,
   evaluateCommandPolicy,
+  evaluateCostPolicy,
   evaluateDiffPolicy,
   evaluateIssuePolicy,
   evaluateRuntimePolicy,
@@ -43,6 +44,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     maxSessionDuration: 0,
     milestone: '',
     autoMerge: true,
+    mergeGate: { requireChecks: true, timeoutSeconds: 900, onTimeout: 'block' },
     mergeTo: '',
     autoCleanup: true,
     runFull: false,
@@ -251,6 +253,20 @@ describe('automation policy', () => {
 
     expect(decision.status).toBe('blocked');
     expect(decision.reason).toContain('Maximum automation runtime');
+  });
+
+  it('blocks configured budgets when cost measurement is unavailable', () => {
+    const config = makeConfig({
+      automationPolicy: {
+        ...makeConfig().automationPolicy!,
+        maxIssueCostUsd: 10,
+      },
+    });
+    const decision = evaluateCostPolicy(config, { issueCostUsd: null, issueNum: 42 });
+
+    expect(decision.status).toBe('blocked');
+    expect(decision.reason).toContain('Cost measurement unavailable');
+    expect(decision.metadata?.issueCostUsd).toBeNull();
   });
 
   it('counts active and paused durable sessions for capacity limits', () => {
