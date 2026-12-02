@@ -90,7 +90,7 @@ describe('buildAgentArgs', () => {
     });
 
     expect(result.command).toBe('codex');
-    expect(result.args).toEqual(['exec', '--model', 'gpt-4', '--sandbox', 'workspace-write']);
+    expect(result.args).toEqual(['exec', '--model', 'gpt-4', '--sandbox', 'workspace-write', '--json']);
   });
 
   test('constructs correct args for opencode agent', () => {
@@ -102,7 +102,7 @@ describe('buildAgentArgs', () => {
     });
 
     expect(result.command).toBe('opencode');
-    expect(result.args).toEqual(['run', '--model', 'deepseek']);
+    expect(result.args).toEqual(['run', '--model', 'deepseek', '--format', 'json']);
   });
 
   test('omits --model when model is empty', () => {
@@ -166,7 +166,7 @@ describe('buildAgentArgs', () => {
     });
 
     expect(result.command).toBe('opencode');
-    expect(result.args).toEqual(['run', '--model', 'deepseek']);
+    expect(result.args).toEqual(['run', '--model', 'deepseek', '--format', 'json']);
   });
 
   test('resume false does not add --continue for claude', () => {
@@ -376,6 +376,96 @@ describe('spawnAgent', () => {
     expect(result.outputTokens).toBe(12000);
   });
 
+  test('parses chunked Codex JSONL usage, final text, and unique tool failures', async () => {
+    let stdoutHandler: Function;
+    mockStdout.on.mockImplementation((event: string, cb: Function) => {
+      if (event === 'data') stdoutHandler = cb;
+    });
+    mockChild.on.mockImplementation((event: string, cb: Function) => {
+      if (event !== 'close') return;
+      queueMicrotask(() => {
+        const lines = [
+          JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }),
+          JSON.stringify({ type: 'item.started', item: { id: 'tool-1', type: 'command_execution', status: 'in_progress' } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'tool-1', type: 'command_execution', status: 'failed', exit_code: 1 } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'message-1', type: 'agent_message', text: 'Implemented.' } }),
+          JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1234, output_tokens: 321 } }),
+          '',
+        ].join('\n');
+        const split = Math.floor(lines.length / 2);
+        stdoutHandler(Buffer.from(lines.slice(0, split)));
+        stdoutHandler(Buffer.from(lines.slice(split)));
+        cb(0);
+      });
+    });
+
+    const result = await spawnAgent({ ...baseOptions, agent: 'codex', model: 'gpt-5.4-codex' });
+
+    expect(result.output).toBe('Implemented.');
+    expect(result.model).toBe('gpt-5.4-codex');
+    expect(result.inputTokens).toBe(1234);
+    expect(result.outputTokens).toBe(321);
+    expect(result.costUsd).toBeUndefined();
+    expect(result.toolCalls).toBe(1);
+    expect(result.toolErrors).toBe(1);
+  });
+
+  test('counts only documented Codex tool items and treats declined calls as errors', async () => {
+    let stdoutHandler: Function;
+    mockStdout.on.mockImplementation((event: string, cb: Function) => {
+      if (event === 'data') stdoutHandler = cb;
+    });
+    mockChild.on.mockImplementation((event: string, cb: Function) => {
+      if (event !== 'close') return;
+      queueMicrotask(() => {
+        stdoutHandler(Buffer.from([
+          JSON.stringify({ type: 'item.started', item: { id: 'todo-1', type: 'todo_list', items: [] } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'todo-1', type: 'todo_list', items: [] } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'warning-1', type: 'error', message: 'non-fatal warning' } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'tool-1', type: 'command_execution', status: 'declined' } }),
+          JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2 } }),
+          '',
+        ].join('\n')));
+        cb(0);
+      });
+    });
+
+    const result = await spawnAgent({ ...baseOptions, agent: 'codex', model: 'gpt-5.4-codex' });
+
+    expect(result.toolCalls).toBe(1);
+    expect(result.toolErrors).toBe(1);
+  });
+
+  test('parses OpenCode JSONL cost, tokens, text, and tool calls', async () => {
+    let stdoutHandler: Function;
+    mockStdout.on.mockImplementation((event: string, cb: Function) => {
+      if (event === 'data') stdoutHandler = cb;
+    });
+    mockChild.on.mockImplementation((event: string, cb: Function) => {
+      if (event !== 'close') return;
+      queueMicrotask(() => {
+        stdoutHandler(Buffer.from([
+          JSON.stringify({ type: 'step_start', part: { id: 'part-0', type: 'step-start' } }),
+          JSON.stringify({ type: 'tool_use', part: { id: 'part-1', type: 'tool', callID: 'call-1', tool: 'bash', state: { status: 'completed' } } }),
+          JSON.stringify({ type: 'text', part: { id: 'part-2', type: 'text', text: 'Done locally.' } }),
+          JSON.stringify({ type: 'step_finish', part: { type: 'step-finish', cost: 0, tokens: { input: 456, output: 78 } } }),
+          '',
+        ].join('\n')));
+        cb(0);
+      });
+    });
+
+    const result = await spawnAgent({ ...baseOptions, agent: 'opencode', model: 'openai/qwen3-coder' });
+
+    expect(result.output).toBe('Done locally.');
+    expect(result.model).toBe('openai/qwen3-coder');
+    expect(result.costUsd).toBe(0);
+    expect(result.inputTokens).toBe(456);
+    expect(result.outputTokens).toBe(78);
+    expect(result.toolCalls).toBe(1);
+    expect(result.toolErrors).toBe(0);
+  });
+
   test('resolves from Claude stream-json result when the child never closes', async () => {
     jest.useFakeTimers();
     try {
@@ -583,12 +673,40 @@ describe('spawnAgent final response capture', () => {
 
   test.each(['codex', 'ollama'] as const)('%s excludes progress and diagnostics from the verdict', async (agent) => {
     const pending = run(agent);
+    const events = Buffer.from([
+      JSON.stringify({ type: 'turn.started' }),
+      JSON.stringify({ type: 'item.completed', item: { id: 'i0', type: 'agent_message', text: 'Inspecting {"verdict":"fail"}' } }),
+      JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', aggregated_output: 'untrusted tool output', exit_code: 0 } }),
+      JSON.stringify({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text: verdict } }),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }),
+    ].join('\n'));
     stderr(Buffer.from('Reading source files...\n'));
-    stdout(Buffer.from(verdict.slice(0, 12)));
+    stdout(events.subarray(0, 40));
     stderr(Buffer.from('tokens used: 123\n'));
-    stdout(Buffer.from(verdict.slice(12)));
+    stdout(events.subarray(40));
     close(0);
-    expect((await pending).output).toBe(verdict);
+    const result = await pending;
+    expect(result).toMatchObject({ exitCode: 0, output: verdict, inputTokens: 10, outputTokens: 5 });
+    expect(result.resultIsError).toBeUndefined();
+  });
+
+  test.each([
+    [[{ type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: verdict } }]],
+    [[{ type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: verdict } }, { type: 'turn.failed', error: { message: 'x' } }]],
+    [[{ type: 'turn.started' }, { type: 'turn.completed', usage: {} }]],
+    [[{ type: 'item.completed', item: { type: 'agent_message', text: verdict } }, { type: 'turn.completed' }, { type: 'turn.started' }]],
+  ])('Codex cannot approve from incomplete or failed output: %j', async (events) => {
+    const pending = run('codex');
+    emit(events);
+    close(0);
+    expect(await pending).toMatchObject({ resultIsError: true });
+  });
+
+  test('Codex cannot approve from plain, non-JSON stdout', async () => {
+    const pending = run('codex');
+    stdout(Buffer.from(verdict));
+    close(0);
+    expect(await pending).toMatchObject({ resultIsError: true });
   });
 
   test('OpenCode extracts only the completed final step, preserving split Unicode chunks', async () => {
@@ -838,6 +956,7 @@ describe('codexSandboxArgs', () => {
       '--model', 'gpt-5.4',
       '--sandbox', 'workspace-write',
       '-c', 'sandbox_workspace_write.writable_roots=["/repo/.git"]',
+      '--json',
     ]);
   });
 });

@@ -67,7 +67,7 @@ jest.mock('../../src/lib/rate-limit', () => ({
 jest.mock('../../src/lib/github', () => ({
   listOpenIssues: jest.fn(() => []),
   listOpenIssuesWithComments: jest.fn(() => []),
-  closeIssue: jest.fn(),
+  closeIssue: jest.fn(() => true),
   updateIssue: jest.fn(),
   createIssue: jest.fn(() => 0),
   commentIssue: jest.fn(),
