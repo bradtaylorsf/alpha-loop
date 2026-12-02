@@ -52,7 +52,7 @@ This keeps epic detection explicit. You opt in by labeling.
 
 Alpha Loop's recommended planning flow is epic-first:
 
-1. `alpha-loop triage` groups related open issues into parent epics. It can create a new parent epic or update an existing open issue labeled `epic`, then comments on child issues with a backlink to the parent.
+1. `alpha-loop triage --dry-run` groups related open issues into parent epics and saves the displayed analysis to `.alpha-loop/triage-<timestamp>.json`. Review that file, then use `alpha-loop triage --apply <file>` to replay it without another AI call. Add `--yes` to apply only its entries marked `selected` without prompts. Applying a proposal can create a new parent epic or update an existing open issue labeled `epic`, then comments on child issues with a backlink to the parent.
 2. `alpha-loop roadmap` schedules the parent epic issue into a milestone. It uses the ordered child checklist as planning context, but does not assign those child issues separately as standalone roadmap items.
 3. `alpha-loop run --epic <N>` ships the child issues from the epic checklist in order. You can also run `alpha-loop run --milestone "<name>"`; when that milestone has exactly one open parent epic, the loop processes that epic.
 4. The verification pass evaluates the completed child issues against the parent epic's acceptance criteria.
@@ -180,7 +180,7 @@ Queue execution is fail-stop by default. Alpha Loop stops at the first epic that
 
 With `--parallel`, Alpha Loop parses queued `Depends on #N`, `after #N`, `requires #N`, and `blocked by #N` references into deterministic topological waves while preserving requested order within each wave. It starts at most `n` child `alpha-loop run --epic <N>` workers at once and waits for all started siblings before advancing. If one worker fails, its running siblings finish; epics that do not depend on the failure still run in later waves, while direct and transitive dependents are skipped with failure details. Any worker failure or dependency skip makes the final queue exit nonzero.
 
-Before workers start, the coordinator syncs generated agent assets and refreshes project context once in the shared checkout. Each child then performs git mutations only in its session worktree and streams combined stdout/stderr to `.alpha-loop/sessions/queue-<timestamp>/epic-<N>.log`; queue context and structured result artifacts live beside the log. The existing per-epic session lock remains the last-resort guard against two workers targeting the same epic.
+The coordinator does not sync or refresh generated files in the shared checkout. Each child checks context freshness and runs any required context scan plus managed-agent-asset sync only in its isolated session worktree. Valid generated changes are committed to that worker's session branch before it is pushed or its draft PR is opened; invalid or missing scan output fails the worker before publication. Worker output streams to `.alpha-loop/sessions/queue-<timestamp>/epic-<N>.log`, and queue context plus structured result artifacts live beside the log. The existing per-epic session lock remains the last-resort guard against two workers targeting the same epic.
 
 If the process crashes inside a child issue before its branch has a PR, run `alpha-loop resume` to recover stranded `agent/issue-*` branches as WIP PRs. Recovered PRs are not marked complete; run the project tests and final verification before merging, then inspect the queue manifest and continue with the remaining epic IDs.
 
@@ -259,10 +259,13 @@ The checklist updater throws loudly if it cannot find the expected `- [ ] #N` li
 
 When every sub-issue in the task-list is either merged or skipped, the loop runs a **verification pass**:
 
-1. The review model (see `pipeline.review.model` in `.alpha-loop.yaml`) reads each sub-issue's Acceptance Criteria checklist.
-2. For each sub-issue, it inspects the merged PR's diff and judges whether each AC item is satisfied.
-3. It aggregates into an overall verdict: `pass`, `partial`, or `fail`.
-4. It posts a structured comment on the epic with the per-sub-issue breakdown.
+1. Alpha Loop resolves the active session branch to an immutable commit SHA. A standalone `--verify-only` run resolves the configured base branch instead.
+2. The review model (see `pipeline.review.model` in `.alpha-loop.yaml`) starts a fresh agent session with that pinned SHA and each merged PR's resulting commit, including squash-merge commits.
+3. For each sub-issue, it evaluates the Acceptance Criteria against the supplied evidence and SHA-qualified repository inspection. Ambient `HEAD`, branch inference, and resumed agent memory are not authoritative evidence.
+4. It returns the exact inspected SHA with an overall verdict: `pass`, `partial`, or `fail`. A missing or mismatched inspected SHA cannot pass.
+5. Alpha Loop posts a structured comment on the epic with the pinned ref, SHA, and per-sub-issue breakdown.
+
+The latest audit is stored under `epicVerification` in the active session's `.alpha-loop/sessions/<session>/session.json`. Standalone runs write `.alpha-loop/sessions/verify-<epic>-<timestamp>/epic-verification.json`. These records include the pinned and reported SHA, resolution time, child PR merge commits, verdict, timestamp, and the fresh-agent memory/resume mode.
 
 Verdict outcomes:
 
@@ -278,7 +281,11 @@ Verdict outcomes:
 alpha-loop run --verify-only 165
 ```
 
-Re-runs just the verification pass on epic `#165`. This is **permissive**: it works even if some sub-issues are not yet merged. When any sub-issue is still open, the overall verdict caps at `partial` — a `pass` is only possible when every sub-issue has shipped.
+Re-runs just the verification pass on epic `#165` against one pinned snapshot of the configured base branch. This is **permissive**: it works even if some sub-issues are not yet merged. When any sub-issue is still open, the overall verdict caps at `partial` — a `pass` is only possible when every sub-issue has shipped. If the base branch or a merged PR's resulting commit cannot be resolved, verification fails before the agent runs.
+
+Each non-dry verify-only invocation creates `.alpha-loop/sessions/verify-<epic>-<epoch>/session.json`. The manifest records the final verdict, whether the epic closed, and an explicit completed or failed session status. `alpha-loop history` also recognizes older flat verify directories and infers terminal verdicts from their logs when possible.
+
+The verification agent emits a `verify` entry to `.alpha-loop/traces/verify-<epic>-<epoch>/stages.jsonl`, so `alpha-loop history <verify-session> --telemetry` and `alpha-loop report routing` include its measured cost or report the invocation as unmeasured.
 
 Use this when you have edited a sub-issue PR, re-tuned the AC, or want to re-judge after a manual fix.
 

@@ -2,11 +2,11 @@
  * Factory Shipper — merge green session PRs, ask a human about stuck ones.
  *
  * `decideShip` is pure: given a PR snapshot and policy it returns merge / wait /
- * skip / ask. It fails closed — a PR with failing, pending, missing or
- * unrecognized checks never merges, and an unknown mergeability waits.
+ * update-branch / skip / ask. Failing, pending or unrecognized checks never
+ * merge. Updates always require successful checks; unknown mergeability waits.
  *
- * `listShippablePrs` and `mergeShippablePr` are the only gh calls, both via
- * ghExec (rate-limited), following github.ts conventions.
+ * GitHub reads and mutations use ghExec (rate-limited), following github.ts
+ * conventions. Branch updates always merge the base into the PR branch.
  */
 import { shellQuote } from './shell.js';
 import { ghExec } from './rate-limit.js';
@@ -28,6 +28,8 @@ export type ShipPr = {
   failingChecks: string[];
   createdAt: string;
   closingIssues: number[];
+  /** PR label names; absent labels cannot satisfy the optional factory review gate. */
+  labels?: string[];
   /** Head commit the checks ran against; when set, merges pin to it (`--match-head-commit`). */
   headRefOid?: string;
   /**
@@ -42,6 +44,8 @@ export type ShipPolicy = {
   merge: boolean;
   adminMerge: boolean;
   requireChecks: boolean;
+  /** Require factory-reviewed and no factory-changes-requested before shipping. Default false. */
+  requireFactoryReview?: boolean;
   checksTimeoutMinutes: number;
   mergeMethod: 'squash' | 'merge' | 'rebase';
   /** Default ['session/issue-'] (factory developer session branches). */
@@ -52,6 +56,7 @@ export type ShipPolicy = {
 
 export type ShipDecision =
   | { action: 'merge'; admin: boolean; reason: string }
+  | { action: 'update-branch'; reason: string }
   | { action: 'wait'; reason: string }
   | { action: 'skip'; reason: string }
   | { action: 'ask'; key: string; question: string; context: string };
@@ -68,7 +73,7 @@ const SUCCESS_STATES = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 
 const PR_LIST_FIELDS = [
   'number', 'title', 'url', 'headRefName', 'headRefOid', 'baseRefName', 'isDraft', 'mergeable',
-  'mergeStateStatus', 'reviewDecision', 'statusCheckRollup', 'createdAt', 'closingIssuesReferences',
+  'mergeStateStatus', 'reviewDecision', 'statusCheckRollup', 'createdAt', 'closingIssuesReferences', 'labels',
 ].join(',');
 
 function upper(value: unknown): string {
@@ -215,6 +220,15 @@ function decideShipRaw(pr: ShipPr, policy: ShipPolicy, now: Date): ShipDecision 
       context: prContext(pr),
     };
   }
+  // This gate covers admin merges as well as normal merges and branch updates.
+  if (policy.requireFactoryReview) {
+    if (pr.labels?.includes('factory-changes-requested')) {
+      return { action: 'wait', reason: 'factory review requested changes' };
+    }
+    if (!pr.labels?.includes('factory-reviewed')) {
+      return { action: 'wait', reason: 'factory review has not passed' };
+    }
+  }
   if (review === 'REVIEW_REQUIRED') {
     // admin_merge exists only to get past the approving-review requirement the
     // loop cannot satisfy. Use it only when every required check is known to
@@ -242,14 +256,18 @@ function decideShipRaw(pr: ShipPr, policy: ShipPolicy, now: Date): ShipDecision 
         }
         return { action: 'wait', reason: `required checks not reported yet: ${missing.join(', ')}` };
       }
-      return { action: 'merge', admin: true, reason: `checks ${pr.checks}; every required check passed; review required — admin merge` };
+      // A review bypass must not also bypass updating a stale branch and its CI.
+      if (mergeState !== 'BEHIND') {
+        return { action: 'merge', admin: true, reason: `checks ${pr.checks}; every required check passed; review required — admin merge` };
+      }
+    } else {
+      return {
+        action: 'ask',
+        key: `ship:${pr.number}:review-required`,
+        question: `PR #${pr.number} is green but ${pr.baseRefName} requires an approving review the loop cannot give. Approve it, or allow admin merge?`,
+        context: prContext(pr),
+      };
     }
-    return {
-      action: 'ask',
-      key: `ship:${pr.number}:review-required`,
-      question: `PR #${pr.number} is green but ${pr.baseRefName} requires an approving review the loop cannot give. Approve it, or allow admin merge?`,
-      context: prContext(pr),
-    };
   }
   if (mergeState === 'BLOCKED') {
     // Blocked by something other than reviews (a required check that has not
@@ -267,7 +285,8 @@ function decideShipRaw(pr: ShipPr, policy: ShipPolicy, now: Date): ShipDecision 
   }
 
   if (mergeState === 'BEHIND') {
-    return { action: 'wait', reason: `branch behind ${pr.baseRefName}; needs update (future auto-rebase)` };
+    if (pr.checks !== 'success') return { action: 'wait', reason: 'branch update requires successful CI checks' };
+    return { action: 'update-branch', reason: `branch behind ${pr.baseRefName}; merge base into PR branch and re-wait for CI` };
   }
   if (mergeState === 'CLEAN' || mergeState === 'HAS_HOOKS') {
     return { action: 'merge', admin: false, reason: `checks ${pr.checks}; merge state ${mergeState}` };
@@ -281,12 +300,15 @@ function decideShipRaw(pr: ShipPr, policy: ShipPolicy, now: Date): ShipDecision 
 /**
  * Decide what the shipper does with one PR. Fails closed: anything not
  * positively green and mergeable waits, skips, or asks a human.
- * `policy.merge === false` turns every merge into a skip (dry-run shipping).
+ * `policy.merge === false` turns merges and branch updates into report-only skips.
  */
 export function decideShip(pr: ShipPr, policy: ShipPolicy, now: Date): ShipDecision {
   const decision = decideShipRaw(pr, policy, now);
   if (decision.action === 'merge' && !policy.merge) {
     return { action: 'skip', reason: 'would merge (ship.merge disabled)' };
+  }
+  if (decision.action === 'update-branch' && !policy.merge) {
+    return { action: 'skip', reason: 'would update branch (ship.merge disabled)' };
   }
   return decision;
 }
@@ -304,6 +326,7 @@ type RawPr = {
   reviewDecision?: string | null;
   statusCheckRollup?: unknown[] | null;
   createdAt?: string;
+  labels?: Array<{ name?: string } | null> | null;
   closingIssuesReferences?: Array<{
     number?: number;
     repository?: { name?: string; owner?: { login?: string } } | null;
@@ -341,6 +364,7 @@ function toShipPr(repo: string, raw: RawPr): ShipPr | null {
     failingChecks: checks.failing,
     createdAt: raw.createdAt ?? '',
     closingIssues: closingIssueNumbers(repo, raw.closingIssuesReferences),
+    labels: (raw.labels ?? []).flatMap((label) => typeof label?.name === 'string' ? [label.name] : []),
     ...(raw.headRefOid ? { headRefOid: raw.headRefOid } : {}),
   };
 }
@@ -416,6 +440,22 @@ export function listShippablePrs(
     })
     .filter((pr): pr is ShipPr => pr !== null)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.number - b.number);
+}
+
+/**
+ * Merge the base into a PR branch using gh's default strategy, never rebase or force-push.
+ * An already-current branch returns updated: false without an error.
+ */
+export function updateShippablePrBranch(repo: string, pr: ShipPr): { updated: boolean; conflict: boolean; error?: string } {
+  const result = ghExec(`gh pr update-branch ${pr.number} --repo ${shellQuote(repo)}`, undefined, true);
+  if (result.exitCode === 0) {
+    return { updated: !/\bPR branch (?:is )?already up-to-date\b/i.test(result.stdout), conflict: false };
+  }
+
+  const detail = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join('\n');
+  // Match explicit merge conflicts, not a generic HTTP 409 (e.g. a changed head SHA).
+  const conflict = /\bmerge conflicts?\b|\bcannot update PR branch due to conflicts\b/i.test(detail);
+  return { updated: false, conflict, error: `gh pr update-branch #${pr.number} failed: ${detail || `exit ${result.exitCode}`}` };
 }
 
 /**

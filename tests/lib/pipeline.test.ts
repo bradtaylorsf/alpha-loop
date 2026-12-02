@@ -22,22 +22,24 @@ jest.mock('../../src/lib/logger', () => ({
 jest.mock('../../src/lib/agent', () => ({
   spawnAgent: jest.fn(),
   buildEndpointEnv: jest.fn().mockReturnValue({}),
+  classifyAgentFailure: jest.requireActual('../../src/lib/agent').classifyAgentFailure,
 }));
 
 jest.mock('../../src/lib/worktree', () => ({
+  allowDestructiveWorktreeSetup: jest.fn(),
   setupWorktree: jest.fn(),
   cleanupWorktree: jest.fn(),
   worktreeHasCommits: jest.fn(),
 }));
 
 jest.mock('../../src/lib/github', () => ({
-  assignIssue: jest.fn(),
-  labelIssue: jest.fn(),
+  assignIssue: jest.fn(() => true),
+  labelIssue: jest.fn(() => true),
   commentIssue: jest.fn(),
   createPR: jest.fn(),
   createIssue: jest.fn(),
-  mergePR: jest.fn(),
-  updateProjectStatus: jest.fn(),
+  mergePR: jest.fn(async () => true),
+  updateProjectStatus: jest.fn(() => true),
   getIssueComments: jest.fn(() => []),
 }));
 
@@ -142,7 +144,7 @@ jest.mock('node:fs', () => ({
 import { exec } from '../../src/lib/shell';
 import { log } from '../../src/lib/logger';
 import { spawnAgent } from '../../src/lib/agent';
-import { setupWorktree, cleanupWorktree, worktreeHasCommits } from '../../src/lib/worktree';
+import { allowDestructiveWorktreeSetup, setupWorktree, cleanupWorktree, worktreeHasCommits } from '../../src/lib/worktree';
 import { labelIssue, commentIssue, createPR, createIssue, mergePR, updateProjectStatus } from '../../src/lib/github';
 import { runTests } from '../../src/lib/testing';
 import { runVerify } from '../../src/lib/verify';
@@ -172,9 +174,11 @@ import type { Config } from '../../src/lib/config';
 const mockExec = exec as jest.MockedFunction<typeof exec>;
 const mockLog = log as jest.Mocked<typeof log>;
 const mockSpawnAgent = spawnAgent as jest.MockedFunction<typeof spawnAgent>;
+const mockAllowDestructive = jest.mocked(allowDestructiveWorktreeSetup);
 const mockSetupWorktree = setupWorktree as jest.MockedFunction<typeof setupWorktree>;
 const mockCleanupWorktree = cleanupWorktree as jest.MockedFunction<typeof cleanupWorktree>;
 const mockWorktreeHasCommits = worktreeHasCommits as jest.MockedFunction<typeof worktreeHasCommits>;
+const mockLabelIssue = labelIssue as jest.MockedFunction<typeof labelIssue>;
 const mockCreatePR = createPR as jest.MockedFunction<typeof createPR>;
 const mockCreateIssue = createIssue as jest.MockedFunction<typeof createIssue>;
 const mockMergePR = mergePR as jest.MockedFunction<typeof mergePR>;
@@ -247,6 +251,11 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     skipLearn: false,
     skipE2e: false,
     autoMerge: false,
+    mergeGate: {
+      requireChecks: true,
+      timeoutSeconds: 900,
+      onTimeout: 'block',
+    },
     mergeTo: '',
     autoCleanup: true,
     runFull: false,
@@ -296,6 +305,7 @@ function makeSession(): SessionContext {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockAllowDestructive.mockReturnValue(true);
   const { existsSync, readFileSync } = require('node:fs');
   (existsSync as jest.Mock).mockReset();
   (existsSync as jest.Mock).mockImplementation((path: unknown) => String(path).includes('review-'));
@@ -315,7 +325,7 @@ beforeEach(() => {
   mockRunTests.mockReturnValue({ passed: true, output: 'All tests passed' });
   mockCreatePR.mockReturnValue('https://github.com/owner/repo/pull/1');
   mockCreateIssue.mockReturnValue(501);
-  mockMergePR.mockReturnValue(undefined as any);
+  mockMergePR.mockResolvedValue(true);
   mockExtractLearnings.mockResolvedValue(null);
   mockGetLearningContext.mockReturnValue('');
   mockGetPreviousResult.mockReturnValue(null);
@@ -332,6 +342,18 @@ beforeEach(() => {
 });
 
 describe('processIssue', () => {
+  test.each([true, false])('passes current lease permission %s to single-issue setup', async permission => {
+    const config = makeConfig();
+    mockAllowDestructive.mockReturnValue(permission);
+    await processIssue(42, 'Test issue', 'Body', config, makeSession());
+    expect(mockAllowDestructive).toHaveBeenCalledWith(config, 42);
+    expect(mockSetupWorktree).toHaveBeenCalledWith(expect.objectContaining({ issueNum: 42, allowDestructive: permission }));
+    const recheck = mockSetupWorktree.mock.calls[0][0].checkDestructivePermission;
+    expect(recheck?.()).toBe(permission);
+    mockAllowDestructive.mockReturnValue(!permission);
+    expect(recheck?.()).toBe(!permission);
+  });
+
   test('fails closed when a review gate artifact is missing', async () => {
     const { existsSync } = require('node:fs');
     (existsSync as jest.Mock).mockReturnValue(false);
@@ -385,6 +407,16 @@ describe('processIssue', () => {
     expect(mockExtractLearnings).toHaveBeenCalled();
     expect(mockSaveResult).toHaveBeenCalled();
     expect(mockCleanupWorktree).toHaveBeenCalled();
+  });
+
+  test('fails before implementation when the in-progress label transition fails', async () => {
+    mockLabelIssue.mockReturnValueOnce(false);
+
+    const result = await processIssue(42, 'Test issue', 'Issue body', makeConfig(), makeSession());
+
+    expect(result.status).toBe('failure');
+    expect(mockSetupWorktree).not.toHaveBeenCalled();
+    expect(mockLog.success).not.toHaveBeenCalledWith(expect.stringContaining('Issue #42 processed'));
   });
 
   test('re-queues and stops before planning when worktree setup fails', async () => {
@@ -463,7 +495,7 @@ describe('processIssue', () => {
     );
     expect(mockExec).toHaveBeenCalledWith("git add -A -- ':(exclude)alpha-loop-pause-request.json' ':(exclude,glob)**/alpha-loop-pause-request.json' .", { cwd: '/tmp/worktree' });
     expect(mockExec).toHaveBeenCalledWith(
-      "git commit -m 'feat: implement issue #42 - Test issue'",
+      "git commit -m 'chore: Test issue (closes #42)'",
       { cwd: '/tmp/worktree' },
     );
     expect(mockSaveResult).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
@@ -877,7 +909,7 @@ describe('processIssue', () => {
     await processIssue(42, "Danger $(touch /tmp/pwned) 'quote'", 'Issue body', makeConfig(), makeSession());
 
     expect(mockExec).toHaveBeenCalledWith(
-      "git commit -m 'feat: implement issue #42 - Danger $(touch /tmp/pwned) '\\''quote'\\'''",
+      "git commit -m 'chore: Danger $(touch /tmp/pwned) '\\''quote'\\'' (closes #42)'",
       { cwd: '/tmp/worktree' },
     );
   });
@@ -1356,6 +1388,139 @@ describe('processIssue', () => {
     expect(mockCleanupWorktree).toHaveBeenCalled();
   });
 
+  test('re-queues without comments or WIP commits when authentication is lost during implementation', async () => {
+    mockSpawnAgent.mockImplementation(async (options) => {
+      if (options.prompt === 'implement prompt') {
+        return {
+          exitCode: 1,
+          output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+          duration: 350,
+        };
+      }
+      return { exitCode: 0, output: 'OK', duration: 1000 };
+    });
+
+    const result = await processIssue(42, 'Test issue', 'Body', makeConfig(), makeSession());
+
+    expect(result.status).toBe('failure');
+    expect(result.failureReason).toBe('agent-unavailable');
+    expect(result.agentFailure).toEqual(expect.objectContaining({
+      kind: 'authentication',
+      fingerprint: 'authentication:oauth-session-expired',
+    }));
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'ready', 'in-progress');
+    expect(updateProjectStatus).toHaveBeenCalledWith('owner/repo', 1, 'owner', 42, 'Todo');
+    expect(commentIssue).not.toHaveBeenCalledWith('owner/repo', 42, expect.stringContaining('failed during implementation'));
+    expect(mockExec.mock.calls.some(([command]) => String(command).includes('wip: partial implementation'))).toBe(false);
+  });
+
+  test('stops before implementation when authentication is lost during planning', async () => {
+    mockSpawnAgent.mockImplementation(async (options) => {
+      if (options.prompt?.includes('structured implementation plan')) {
+        return {
+          exitCode: 1,
+          output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+          duration: 300,
+        };
+      }
+      return { exitCode: 0, output: 'OK', duration: 1000 };
+    });
+
+    const result = await processIssue(42, 'Test issue', 'Body', makeConfig(), makeSession());
+
+    expect(result.failureReason).toBe('agent-unavailable');
+    expect(mockSpawnAgent).toHaveBeenCalledTimes(1);
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'ready', 'in-progress');
+    expect(commentIssue).not.toHaveBeenCalled();
+  });
+
+  test('re-queues and suppresses the issue PR when authentication is lost during review', async () => {
+    mockCleanupWorktree.mockRejectedValueOnce(new Error('git worktree cleanup failed'));
+    mockSpawnAgent.mockImplementation(async (options) => {
+      if (options.prompt === 'review prompt') {
+        return {
+          exitCode: 1,
+          output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+          duration: 300,
+        };
+      }
+      return { exitCode: 0, output: 'OK', duration: 1000 };
+    });
+
+    const result = await processIssue(42, 'Test issue', 'Body', makeConfig(), makeSession());
+
+    expect(result.failureReason).toBe('agent-unavailable');
+    expect(result.agentFailure).toEqual(expect.objectContaining({
+      kind: 'authentication',
+      fingerprint: 'authentication:oauth-session-expired',
+    }));
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'ready', 'in-progress');
+    expect(updateProjectStatus).toHaveBeenCalledWith('owner/repo', 1, 'owner', 42, 'Todo');
+    expect(mockCreatePR).not.toHaveBeenCalled();
+    expect(commentIssue).not.toHaveBeenCalled();
+  });
+
+  test('re-queues and suppresses the issue PR when authentication is lost during live verification', async () => {
+    const { existsSync, readFileSync } = require('node:fs');
+    (existsSync as jest.Mock).mockImplementation((path: unknown) => (
+      String(path).includes('plan-issue-42.json') || String(path).includes('review-issue-42.json')
+    ));
+    (readFileSync as jest.Mock).mockImplementation((path: unknown) => {
+      if (String(path).includes('plan-issue-42.json')) {
+        return JSON.stringify({
+          summary: 'Plan with live verification',
+          files: [],
+          implementation: 'Implement it',
+          testing: { needed: false, reason: 'Verified live' },
+          verification: { needed: true, method: 'playwright', reason: 'Runtime behavior' },
+        });
+      }
+      if (String(path).includes('review-issue-42.json')) {
+        return JSON.stringify({ passed: true, summary: 'Review passed', findings: [] });
+      }
+      return '';
+    });
+    mockRunVerify.mockResolvedValue({
+      passed: false,
+      skipped: false,
+      output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+    });
+
+    const result = await processIssue(
+      42,
+      'Test issue',
+      'Body',
+      makeConfig({ skipVerify: false }),
+      makeSession(),
+    );
+
+    expect(mockRunVerify).toHaveBeenCalledTimes(1);
+    expect(result.failureReason).toBe('agent-unavailable');
+    expect(result.agentFailure?.kind).toBe('authentication');
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'ready', 'in-progress');
+    expect(mockCreatePR).not.toHaveBeenCalled();
+  });
+
+  test('promotes matching instant plan and implementation exits to agent unavailable', async () => {
+    mockSpawnAgent.mockResolvedValue({
+      exitCode: 1,
+      output: 'CLI transport failed with invariant alpha',
+      duration: 250,
+    });
+
+    const result = await processIssue(42, 'Test issue', 'Body', makeConfig(), makeSession());
+
+    expect(mockSpawnAgent).toHaveBeenCalledTimes(2);
+    expect(result.failureReason).toBe('agent-unavailable');
+    expect(result.agentFailure).toEqual(expect.objectContaining({
+      kind: 'execution',
+      fingerprint: expect.stringMatching(/^execution:/),
+    }));
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'ready', 'in-progress');
+    expect(commentIssue).not.toHaveBeenCalled();
+    expect(mockExec.mock.calls.some(([command]) => String(command).includes('wip: partial implementation'))).toBe(false);
+  });
+
   test('re-queues issue on transient error (usage limit) during implementation', async () => {
     mockSpawnAgent.mockImplementation(async (options) => {
       if (options.prompt === 'implement prompt') {
@@ -1527,6 +1692,35 @@ describe('processIssue', () => {
     }));
   });
 
+  test('uses one preserved fix prefix for prompts, fallback commits, and the PR', async () => {
+    mockExec.mockImplementation((cmd: string) => {
+      if (cmd === 'git status --porcelain') {
+        return { stdout: ' M src/lib/pipeline.ts\n', stderr: '', exitCode: 0 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+
+    await processIssue(
+      410,
+      'fix: Correct release classification',
+      'Body',
+      makeConfig(),
+      makeSession(),
+      { issueLabels: ['bug'] },
+    );
+
+    expect(mockBuildImplementPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      labels: ['bug'],
+    }));
+    expect(mockExec).toHaveBeenCalledWith(
+      "git commit -m 'fix: Correct release classification (closes #410)'",
+      { cwd: '/tmp/worktree' },
+    );
+    expect(mockCreatePR).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'fix: Correct release classification (closes #410)',
+    }));
+  });
+
   test('review gate loops back to implementer when review fails', async () => {
     const { existsSync, readFileSync } = require('node:fs');
     const mockExistsSync = existsSync as jest.MockedFunction<typeof import('node:fs').existsSync>;
@@ -1576,14 +1770,16 @@ describe('processIssue', () => {
   });
 
   test('preserves worktree when auto-merge fails', async () => {
-    mockMergePR.mockImplementation(() => { throw new Error('merge conflict'); });
+    mockMergePR.mockResolvedValue(false);
 
-    await processIssue(42, 'Test issue', 'Body', makeConfig({ autoMerge: true }), makeSession());
+    const result = await processIssue(42, 'Test issue', 'Body', makeConfig({ autoMerge: true }), makeSession());
 
+    expect(result.status).toBe('failure');
     // Cleanup should be called with preserveIfCommits: true
     expect(mockCleanupWorktree).toHaveBeenCalledWith(
       expect.objectContaining({ preserveIfCommits: true }),
     );
+    expect(mockLog.success).not.toHaveBeenCalledWith(expect.stringContaining('Issue #42 processed'));
   });
 
   test('refreshes the session branch only inside its worktree after auto-merge', async () => {
@@ -1825,10 +2021,70 @@ describe('processIssue — retry-with-escalation', () => {
 });
 
 describe('processBatch', () => {
+  test.each([true, false])('passes current lease permission %s to batch setup', async permission => {
+    const config = makeConfig({ batch: true });
+    mockAllowDestructive.mockReturnValue(permission);
+    await processBatch(batchIssues, config, makeSession());
+    expect(mockAllowDestructive).toHaveBeenCalledWith(config, 10);
+    expect(mockSetupWorktree).toHaveBeenCalledWith(expect.objectContaining({ issueNum: 10, allowDestructive: permission }));
+    const recheck = mockSetupWorktree.mock.calls[0][0].checkDestructivePermission;
+    expect(recheck?.()).toBe(permission);
+    mockAllowDestructive.mockReturnValue(!permission);
+    expect(recheck?.()).toBe(!permission);
+  });
+
   const batchIssues = [
     { number: 10, title: 'Issue 10', body: 'Body 10' },
     { number: 11, title: 'Issue 11', body: 'Body 11' },
   ];
+
+  test('re-queues the entire batch without comments or WIP commits when authentication is lost', async () => {
+    mockSpawnAgent.mockImplementation(async (options) => {
+      if (options.prompt === 'batch implement prompt') {
+        return {
+          exitCode: 1,
+          output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+          duration: 400,
+        };
+      }
+      return { exitCode: 0, output: 'OK', duration: 1000 };
+    });
+
+    const results = await processBatch(batchIssues, makeConfig({ batch: true }), makeSession());
+
+    expect(results).toHaveLength(2);
+    expect(results.every((result) => result.failureReason === 'agent-unavailable')).toBe(true);
+    expect(results.every((result) => result.agentFailure?.kind === 'authentication')).toBe(true);
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 10, 'ready', 'in-progress');
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 11, 'ready', 'in-progress');
+    expect(updateProjectStatus).toHaveBeenCalledWith('owner/repo', 1, 'owner', 10, 'Todo');
+    expect(updateProjectStatus).toHaveBeenCalledWith('owner/repo', 1, 'owner', 11, 'Todo');
+    expect(commentIssue).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.stringContaining('failed during batch'));
+    expect(mockExec.mock.calls.some(([command]) => String(command).includes('wip: partial batch implementation'))).toBe(false);
+  });
+
+  test('re-queues the entire batch and suppresses its PR when authentication is lost during review', async () => {
+    mockSpawnAgent.mockImplementation(async (options) => {
+      if (options.prompt === 'batch review prompt') {
+        return {
+          exitCode: 1,
+          output: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+          duration: 400,
+        };
+      }
+      return { exitCode: 0, output: 'OK', duration: 1000 };
+    });
+
+    const results = await processBatch(batchIssues, makeConfig({ batch: true }), makeSession());
+
+    expect(results).toHaveLength(2);
+    expect(results.every((result) => result.failureReason === 'agent-unavailable')).toBe(true);
+    expect(results.every((result) => result.agentFailure?.kind === 'authentication')).toBe(true);
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 10, 'ready', 'in-progress');
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 11, 'ready', 'in-progress');
+    expect(mockCreatePR).not.toHaveBeenCalled();
+    expect(commentIssue).not.toHaveBeenCalled();
+  });
 
   test('blocks batch auto-merge when the review gate artifact is missing', async () => {
     const { existsSync } = require('node:fs');
@@ -1897,6 +2153,25 @@ describe('processBatch', () => {
     expect(mockExtractLearnings).toHaveBeenCalledWith(expect.objectContaining({ epicContext }));
     expect(mockCreatePR).toHaveBeenCalledWith(expect.objectContaining({
       body: expect.stringContaining('Part of #195'),
+    }));
+  });
+
+  test('derives batch prompt metadata and PR type from member issues', async () => {
+    const issues = [
+      { number: 10, title: 'Correct it', body: 'Body', labels: ['bug'] },
+      { number: 11, title: 'docs: Explain it', body: 'Body', labels: ['documentation'] },
+    ];
+
+    await processBatch(issues, makeConfig({ batch: true }), makeSession());
+
+    expect(mockBuildBatchImplementPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      issues: expect.arrayContaining([
+        expect.objectContaining({ issueNum: 10, labels: ['bug'] }),
+        expect.objectContaining({ issueNum: 11, labels: ['documentation'] }),
+      ]),
+    }));
+    expect(mockCreatePR).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'fix: batch implementation (#10, #11)',
     }));
   });
 
@@ -1970,14 +2245,16 @@ describe('processBatch', () => {
   });
 
   test('preserves worktree when auto-merge fails', async () => {
-    mockMergePR.mockImplementation(() => { throw new Error('DIRTY merge state'); });
+    mockMergePR.mockResolvedValue(false);
 
-    await processBatch(batchIssues, makeConfig({ autoMerge: true, batch: true }), makeSession());
+    const results = await processBatch(batchIssues, makeConfig({ autoMerge: true, batch: true }), makeSession());
 
+    expect(results.every((result) => result.status === 'failure')).toBe(true);
     // Cleanup should preserve commits
     expect(mockCleanupWorktree).toHaveBeenCalledWith(
       expect.objectContaining({ preserveIfCommits: true }),
     );
+    expect(mockLog.success).not.toHaveBeenCalledWith(expect.stringContaining('Batch complete'));
   });
 
   test('cleans up worktree normally after successful merge', async () => {
@@ -2137,13 +2414,18 @@ describe('finalizeQuickRun', () => {
     expect(mockCreatePR).toHaveBeenCalledWith(expect.objectContaining({
       base: 'session/20260330-143000',
       head: 'agent/issue-42',
-      title: 'feat: quick session for epic #100 (#42, #43)',
+      title: 'chore: quick session for epic #100 (#42, #43)',
     }));
     const prBody = mockCreatePR.mock.calls[0][0].body;
     expect(prBody).toContain('- #42: First issue (closes #42)');
     expect(prBody).toContain('- #43: Second issue (closes #43)');
     expect(prBody).toContain('Part of epic #100');
-    expect(mockMergePR).toHaveBeenCalledWith('owner/repo', 'agent/issue-42');
+    expect(mockMergePR).toHaveBeenCalledWith(
+      'owner/repo',
+      'agent/issue-42',
+      'squash',
+      expect.objectContaining({ requireChecks: true, onTimeout: 'block' }),
+    );
     expect(mockCleanupWorktree).toHaveBeenCalledWith(expect.objectContaining({
       worktreePath: '/tmp/quick-worktree',
       preserveIfCommits: false,
@@ -2162,9 +2444,26 @@ describe('finalizeQuickRun', () => {
     expect(result.merged).toBe(false);
     expect(mockCreatePR).toHaveBeenCalledWith(expect.objectContaining({
       base: 'master',
-      title: 'feat: quick session (#42, #43)',
+      title: 'chore: quick session (#42, #43)',
     }));
     expect(mockMergePR).not.toHaveBeenCalled();
+  });
+
+  test('uses fix for a bug-only quick session so the release remains a patch', async () => {
+    await finalizeQuickRun({
+      issues: [
+        { number: 42, title: 'Correct one', labels: ['bug'] },
+        { number: 43, title: 'fix: Correct two', labels: ['bug'] },
+      ],
+      config: makeConfig({ autoMerge: false }),
+      session: makeSession(),
+      worktreePath: '/tmp/quick-worktree',
+      worktreeBranch: 'agent/issue-42',
+    });
+
+    const title = mockCreatePR.mock.calls[0][0].title;
+    expect(title).toBe('fix: quick session (#42, #43)');
+    expect(/^feat(\([^)]+\))?:/m.test(title)).toBe(false);
   });
 
   test('invokes the fix agent when tests fail, then retries', async () => {
@@ -2208,6 +2507,29 @@ describe('finalizeQuickRun', () => {
     expect(mockCleanupWorktree).toHaveBeenCalledWith(expect.objectContaining({
       preserveIfCommits: true,
     }));
+  });
+
+  test('treats a missing PR at merge time as unshipped and preserves the worktree', async () => {
+    mockMergePR.mockResolvedValue(false);
+
+    const result = await finalizeQuickRun({
+      issues,
+      config: makeConfig({ autoMerge: true }),
+      session: makeSession(),
+      worktreePath: '/tmp/quick-worktree',
+      worktreeBranch: 'agent/issue-42',
+    });
+
+    expect(result.merged).toBe(false);
+    expect(mockCleanupWorktree).toHaveBeenCalledWith(expect.objectContaining({
+      worktreePath: '/tmp/quick-worktree',
+      preserveIfCommits: true,
+    }));
+    expect(labelIssue).toHaveBeenCalledWith('owner/repo', 42, 'failed', 'in-progress');
+    expect(labelIssue).not.toHaveBeenCalledWith('owner/repo', 42, 'in-review', 'in-progress');
+    expect(commentIssue).toHaveBeenCalledWith(
+      'owner/repo', 42, expect.stringContaining('did not ship this issue'),
+    );
   });
 
   test('dry run skips everything', async () => {
@@ -2288,7 +2610,7 @@ describe('auto-commit before pause (sandboxed agents that cannot commit)', () =>
       { cwd: '/tmp/worktree' },
     );
     expect(mockExec).toHaveBeenCalledWith(
-      "git commit -m 'feat: implement issue #42 - Test issue'",
+      "git commit -m 'chore: Test issue (closes #42)'",
       { cwd: '/tmp/worktree' },
     );
   });
@@ -2306,7 +2628,7 @@ describe('auto-commit before pause (sandboxed agents that cannot commit)', () =>
     // Only the control-plane file was dirty — nothing to commit.
     expect(result.autoCommittedByPipeline).toBeUndefined();
     expect(mockExec).not.toHaveBeenCalledWith(
-      expect.stringContaining('git commit -m \'feat: implement issue #42'),
+      expect.stringContaining("git commit -m 'chore: Test issue (closes #42)'"),
       expect.anything(),
     );
   });

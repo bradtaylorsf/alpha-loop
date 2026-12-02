@@ -1,4 +1,5 @@
-import { createSession, ensureSessionWorktree, saveResult, getPreviousResult, finalizeSession, writeCrashMarker, loadCrashMarkers, clearCrashMarker } from '../../src/lib/session';
+import { createSession, createVerifySession, ensureSessionWorktree, saveResult, getPreviousResult, finalizeSession, writeCrashMarker, loadCrashMarkers, clearCrashMarker, recordEpicVerificationAudit, writeEpicVerificationAuditArtifact } from '../../src/lib/session';
+import type { EpicVerificationAudit } from '../../src/lib/session';
 import type { PipelineResult } from '../../src/lib/pipeline';
 import type { BranchAncestryMode, QueueSessionContext } from '../../src/lib/epic-queue';
 
@@ -9,6 +10,7 @@ jest.mock('../../src/lib/shell', () => ({
 }));
 
 jest.mock('../../src/lib/worktree', () => ({
+  allowDestructiveWorktreeSetup: jest.fn(),
   setupWorktree: jest.fn(),
 }));
 
@@ -32,7 +34,7 @@ jest.mock('../../src/lib/logger', () => ({
 
 jest.mock('../../src/lib/github', () => ({
   createPR: jest.fn(),
-  updateProjectStatus: jest.fn(),
+  updateProjectStatus: jest.fn(() => true),
 }));
 
 jest.mock('../../src/lib/learning', () => ({
@@ -51,13 +53,14 @@ jest.mock('node:fs', () => ({
 }));
 
 import { exec } from '../../src/lib/shell';
-import { setupWorktree } from '../../src/lib/worktree';
+import { allowDestructiveWorktreeSetup, setupWorktree } from '../../src/lib/worktree';
 import { createPR } from '../../src/lib/github';
 import { repairSessionLearningArtifacts, repairSessionSummaryArtifact } from '../../src/lib/learning';
 import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, unlinkSync, renameSync } from 'node:fs';
 import type { Config } from '../../src/lib/config';
 
 const mockExec = exec as jest.MockedFunction<typeof exec>;
+const mockAllowDestructive = jest.mocked(allowDestructiveWorktreeSetup);
 const mockSetupWorktree = setupWorktree as jest.MockedFunction<typeof setupWorktree>;
 const mockCreatePR = createPR as jest.MockedFunction<typeof createPR>;
 const mockMkdirSync = mkdirSync as jest.MockedFunction<typeof mkdirSync>;
@@ -95,6 +98,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     skipLearn: false,
     skipE2e: false,
     autoMerge: false,
+    mergeGate: { requireChecks: true, timeoutSeconds: 900, onTimeout: 'block' },
     mergeTo: '',
     autoCleanup: true,
     runFull: false,
@@ -159,6 +163,7 @@ function makeQueueContext(overrides: Partial<QueueSessionContext> = {}): QueueSe
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockAllowDestructive.mockReturnValue(true);
   mockExec.mockReturnValue({ stdout: '', stderr: '', exitCode: 0 });
   mockExistsSync.mockReturnValue(false);
   mockReaddirSync.mockReturnValue([]);
@@ -171,6 +176,47 @@ beforeEach(() => {
 });
 
 describe('createSession', () => {
+  test.each(['missing', 'lost during setup'])('refuses a resumed session reset when the issue lease is %s', async scenario => {
+    const config = makeConfig({ autoMerge: true });
+    const session = createSession(config, { issueNum: 42, slugOverride: 'issue-42-test' });
+    mockAllowDestructive.mockReturnValue(scenario !== 'missing');
+    mockSetupWorktree.mockImplementation(async options => {
+      mockAllowDestructive.mockReturnValue(false);
+      return { path: options.worktreePath!, branch: options.branch!, resumed: true };
+    });
+
+    await expect(ensureSessionWorktree(session, config)).rejects.toThrow(/issue #42.*lease/);
+    expect(mockExec.mock.calls.some(([cmd]) => /git (reset|commit|push)/.test(cmd))).toBe(false);
+    expect(session.worktreePath).toBeUndefined();
+    // A failed attempt must not cache the checkout and bypass the guard on retry.
+    await expect(ensureSessionWorktree(session, config)).rejects.toThrow(/lease/);
+  });
+
+  test('allows a resumed session reset while the issue lease is still owned', async () => {
+    const config = makeConfig({ autoMerge: true });
+    const session = createSession(config, { issueNum: 42, slugOverride: 'issue-42-test' });
+    mockSetupWorktree.mockImplementation(async options => ({
+      path: options.worktreePath!, branch: options.branch!, resumed: true,
+    }));
+
+    await ensureSessionWorktree(session, config);
+
+    expect(mockExec).toHaveBeenCalledWith("git reset --hard 'origin/master'", { cwd: session.worktreePath });
+  });
+
+  test.each([true, false])('checks the target issue lease for session setup (permission %s)', async permission => {
+    const config = makeConfig();
+    const session = createSession(config, { issueNum: 42, parentEpicNum: 454, slugOverride: 'issue-42-test' });
+    mockAllowDestructive.mockReturnValue(permission);
+    await ensureSessionWorktree(session, config);
+    expect(mockAllowDestructive).toHaveBeenCalledWith(config, 42);
+    expect(mockSetupWorktree).toHaveBeenCalledWith(expect.objectContaining({ issueNum: 42, allowDestructive: permission }));
+    const recheck = mockSetupWorktree.mock.calls[0][0].checkDestructivePermission;
+    expect(recheck?.()).toBe(permission);
+    mockAllowDestructive.mockReturnValue(!permission);
+    expect(recheck?.()).toBe(!permission);
+  });
+
   test('generates session name with timestamp format', () => {
     const session = createSession(makeConfig());
 
@@ -226,6 +272,61 @@ describe('createSession', () => {
     expect(mockRenameSync).toHaveBeenCalledWith(
       expect.stringContaining('session.json.tmp'),
       expect.stringContaining('session.json'),
+    );
+  });
+
+  test('persists epic verification audit metadata in the durable manifest', () => {
+    const session = createSession(makeConfig(), { epicNum: 397, epicTitle: 'Pinned verification' });
+    const initialWrite = mockWriteFileSync.mock.calls.find((call) => String(call[0]).endsWith('session.json.tmp'));
+    const initialManifest = String(initialWrite?.[1]);
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(initialManifest);
+    const audit: EpicVerificationAudit = {
+      epicNumber: 397,
+      pinnedRef: 'session/epic-397-pinned-verification',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [{
+        issueNum: 398,
+        url: 'https://github.com/owner/repo/pull/501',
+        mergeCommitSha: 'a4670c1f3ac86c916a0f4f5d4dc6f7150d15b5c3',
+      }],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    };
+
+    recordEpicVerificationAudit(session, audit);
+
+    const updatedWrite = mockWriteFileSync.mock.calls.at(-1);
+    expect(String(updatedWrite?.[0])).toContain('session.json.tmp');
+    expect(JSON.parse(String(updatedWrite?.[1])).epicVerification).toEqual(audit);
+  });
+
+  test('writes the standalone verify-only audit artifact atomically', () => {
+    const audit = {
+      epicNumber: 397,
+      pinnedRef: 'master',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    } satisfies EpicVerificationAudit;
+
+    const artifactPath = writeEpicVerificationAuditArtifact('/tmp/verify-397', audit);
+
+    expect(artifactPath).toBe('/tmp/verify-397/epic-verification.json');
+    expect(mockWriteFileSync).toHaveBeenCalledWith(
+      '/tmp/verify-397/epic-verification.json.tmp',
+      `${JSON.stringify(audit, null, 2)}\n`,
+    );
+    expect(mockRenameSync).toHaveBeenCalledWith(
+      '/tmp/verify-397/epic-verification.json.tmp',
+      '/tmp/verify-397/epic-verification.json',
     );
   });
 
@@ -293,6 +394,91 @@ describe('createSession', () => {
       expect.stringContaining('git push origin'),
     ]));
     expect(setupRanInsideLock).toBe(false);
+  });
+
+  test('commits prepared generated files before pushing and opening the draft PR', async () => {
+    const events: string[] = [];
+    mockExec.mockImplementation((cmd: string) => {
+      if (cmd.startsWith('git ls-remote --heads')) return { stdout: '', stderr: '', exitCode: 0 };
+      if (cmd.startsWith('git diff --cached --quiet --')) return { stdout: '', stderr: '', exitCode: 1 };
+      if (cmd.startsWith('git commit')) events.push('commit');
+      if (cmd.startsWith('git push')) events.push('push');
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    mockCreatePR.mockImplementation(() => {
+      events.push('pr');
+      return 'https://github.com/owner/repo/pull/408';
+    });
+    const config = makeConfig({ autoMerge: true });
+    const session = createSession(config, { epicNum: 408, epicTitle: 'Refresh Context' });
+
+    await ensureSessionWorktree(session, config, {
+      prepare: async (worktreePath) => {
+        events.push(`prepare:${worktreePath}`);
+        return {
+          commitMessage: 'chore: refresh project context',
+          paths: ['.alpha-loop/context.md', 'AGENTS.md'],
+        };
+      },
+    });
+
+    expect(events).toEqual([
+      expect.stringMatching(/^prepare:.*session-epic-408-refresh-context$/),
+      'commit',
+      'push',
+      'pr',
+    ]);
+    expect(mockExec).toHaveBeenCalledWith(
+      "git commit -m 'chore: refresh project context' -- '.alpha-loop/context.md' 'AGENTS.md'",
+      { cwd: expect.stringContaining('.worktrees/session-epic-408-refresh-context') },
+    );
+    expect(mockExec.mock.calls.some(([cmd]) => String(cmd).includes('git commit --allow-empty'))).toBe(false);
+  });
+
+  test('does not publish a new session branch when preparation fails', async () => {
+    const config = makeConfig({ autoMerge: true });
+    const session = createSession(config, { epicNum: 408, epicTitle: 'Refresh Context' });
+
+    await expect(ensureSessionWorktree(session, config, {
+      prepare: () => { throw new Error('invalid generated markdown'); },
+    })).rejects.toThrow('invalid generated markdown');
+
+    expect(mockExec.mock.calls.some(([cmd]) => String(cmd).startsWith('git push origin'))).toBe(false);
+    expect(mockCreatePR).not.toHaveBeenCalled();
+  });
+
+  test('pushes prepared context onto an existing resumed session branch without opening another PR', async () => {
+    mockExec.mockImplementation((cmd: string) => {
+      if (cmd.startsWith('git ls-remote --heads')) {
+        return { stdout: 'abc refs/heads/session/epic-408-refresh-context', stderr: '', exitCode: 0 };
+      }
+      if (cmd.startsWith('git diff --cached --quiet --')) return { stdout: '', stderr: '', exitCode: 1 };
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    mockSetupWorktree.mockImplementation(async (options) => ({
+      path: options.worktreePath ?? '/project/.worktrees/session-test',
+      branch: options.branch ?? `agent/issue-${options.issueNum}`,
+      resumed: true,
+    }));
+    const config = makeConfig({ autoMerge: true });
+    const session = createSession(config, { epicNum: 408, epicTitle: 'Refresh Context' });
+
+    await ensureSessionWorktree(session, config, {
+      prepare: () => ({
+        commitMessage: 'chore: refresh project context',
+        paths: ['.alpha-loop/context.md'],
+      }),
+    });
+
+    expect(mockExec).toHaveBeenCalledWith(
+      "git commit -m 'chore: refresh project context' -- '.alpha-loop/context.md'",
+      { cwd: expect.stringContaining('.worktrees/session-epic-408-refresh-context') },
+    );
+    expect(mockExec).toHaveBeenCalledWith(
+      "git push origin 'session/epic-408-refresh-context'",
+      { cwd: expect.stringContaining('.worktrees/session-epic-408-refresh-context') },
+    );
+    expect(mockCreatePR).not.toHaveBeenCalled();
   });
 
   test('does not create session branch in dryRun mode', () => {
@@ -472,6 +658,42 @@ describe('createSession', () => {
     expect(headMutations.length).toBeGreaterThan(0);
     expect(headMutations.every(([, options]) => sessionPaths.has(options?.cwd))).toBe(true);
     expect(headMutations.some(([, options]) => options?.cwd === process.cwd())).toBe(false);
+  });
+});
+
+describe('createVerifySession', () => {
+  test('creates a flat verify session with a durable running manifest and trace references', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-08-15T12:34:56.000Z'));
+
+    try {
+      const session = createVerifySession(makeConfig(), 396);
+
+      expect(session.name).toBe('verify-396-1786797296000');
+      expect(session.resultsDir).toContain('.alpha-loop/sessions/verify-396-1786797296000');
+      expect(session.logsDir).toBe(`${session.resultsDir}/logs`);
+      expect(session.worktreePath).toBeUndefined();
+
+      const manifestWrite = mockWriteFileSync.mock.calls.find((call) => String(call[0]).endsWith('session.json.tmp'));
+      expect(manifestWrite).toBeDefined();
+      const manifest = JSON.parse(String(manifestWrite?.[1]));
+      expect(manifest).toEqual(expect.objectContaining({
+        name: session.name,
+        parentEpicNumber: 396,
+        status: 'running',
+        stage: 'verify',
+        worktree: null,
+        verification: {
+          epicNumber: 396,
+          status: 'running',
+          verdict: null,
+          closedEpic: false,
+        },
+      }));
+      expect(manifest.logs.traceDir).toBe('.alpha-loop/traces/verify-396-1786797296000');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

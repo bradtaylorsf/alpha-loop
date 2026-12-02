@@ -19,6 +19,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  DEFAULT_DAEMON_CONFIG,
   getFactoryConfig,
   resolveFactoryPaths,
   type Config,
@@ -26,6 +27,7 @@ import {
   type FactoryPaths,
   FACTORY_MAX_DEVELOPERS,
 } from './config.js';
+import { assertNoLiveDaemon } from './daemon.js';
 import { ensureInboxFile, nextPendingIdeas, readInbox, recoverTakenIdeas, updateIdea, type InboxIdea } from './factory-inbox.js';
 import { planDispatch, extractTouches, type DispatchCandidate, type DispatchPlan, type DispatchSkip } from './factory-planner.js';
 import {
@@ -38,7 +40,7 @@ import {
   type FactoryQuestion,
   type NewQuestion,
 } from './factory-questions.js';
-import { decideShip, listShippablePrs, mergeShippablePr, type ShipDecision, type ShipPolicy, type ShipPr } from './factory-ship.js';
+import { decideShip, listShippablePrs, mergeShippablePr, updateShippablePrBranch, type ShipDecision, type ShipPolicy, type ShipPr } from './factory-ship.js';
 import {
   readPmProgress,
   readWorkerResult,
@@ -49,6 +51,7 @@ import {
   type WorkerExit,
   type WorkerHandle,
 } from './factory-workers.js';
+import { createFactoryRelease, inspectFactoryRelease, type DueRelease, type ReleaseInspection, type ReleaseOutcome } from './factory-release.js';
 import { parseSubIssues } from './epics.js';
 import { emitFactoryEvent, type EmitFactoryEventInput, type FactoryEventName, type LifecycleEventContext } from './events.js';
 import { ingestFeedback } from './feedback.js';
@@ -79,6 +82,8 @@ export type FactoryRunOptions = {
   signal?: AbortSignal;
   /** Install SIGINT/SIGTERM handlers (default true). */
   handleSignals?: boolean;
+  /** Startup lock liveness probe; defaults to checking local processes. */
+  isPidAlive?: (pid: number) => boolean;
 };
 
 export type DeveloperSpawnRequest = { issue: number; title: string; baseBranch: string; verbose?: boolean };
@@ -94,6 +99,9 @@ export type FactoryActions = {
   spawnDeveloper(req: DeveloperSpawnRequest): WorkerHandle;
   spawnPm(req: PmSpawnRequest): WorkerHandle;
   listShippable(): ShipPr[];
+  inspectRelease(): ReleaseInspection;
+  createRelease(due: DueRelease): ReleaseOutcome;
+  updateBranch(pr: ShipPr): ReturnType<typeof updateShippablePrBranch>;
   merge(pr: ShipPr, admin: boolean): { merged: boolean; error?: string };
   /** Issue questions: comment the answer on the issue, then relabel it ready. */
   applyAnswer(q: FactoryQuestion): { applied: boolean; note: string };
@@ -132,6 +140,8 @@ export type FactoryMemory = {
   owned: OwnedPr[];
   /** ship:* question key → PR state signature it was asked for (no re-ask until it changes). */
   shipAsked: Record<string, string>;
+  /** PR number → last update attempt and the head awaiting fresh CI (including uncertain update outcomes). */
+  branchUpdates: Record<string, { attemptedAt: string; previousHead?: string }>;
   /** Issues whose session PR this factory merged (dependency-satisfied even if still open). */
   mergedIssues: number[];
 };
@@ -165,6 +175,8 @@ export type FactoryDryRunPlan = {
   queued: Array<{ issue: number; title: string }>;
   ship: Array<{ pr: number; action: ShipDecision['action']; reason: string }>;
   shipError?: string;
+  release?: ReleaseInspection;
+  releaseError?: string;
 };
 
 export type FactorySummary = {
@@ -270,15 +282,23 @@ export function applyIssueAnswer(config: Config, q: FactoryQuestion): { applied:
     }
     note = `answer recorded on #${q.issue} via feedback ingest`;
   } catch (err) {
-    log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
-    const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
-    if (!commentIssue(config.repo, q.issue, body)) {
-      return { applied: false, note: `could not comment on #${q.issue}` };
+    if ((err as { commentPosted?: boolean }).commentPosted) {
+      note = `answer commented on #${q.issue}`;
+    } else {
+      log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
+      const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
+      if (!commentIssue(config.repo, q.issue, body)) {
+        return { applied: false, note: `could not comment on #${q.issue}` };
+      }
+      note = `answer commented on #${q.issue}`;
     }
-    note = `answer commented on #${q.issue}`;
   }
-  labelIssue(config.repo, q.issue, ready, NEEDS_HUMAN_LABEL);
-  labelIssue(config.repo, q.issue, ready, FAILED_LABEL);
+  // Either call adds `ready`; one may fail just because the repo lacks the label it removes.
+  const cleared = [NEEDS_HUMAN_LABEL, FAILED_LABEL].map((label) => labelIssue(config.repo, q.issue!, ready, label));
+  if (!cleared.some(Boolean)) {
+    log.warn(`Factory: answer ${q.id} is recorded but #${q.issue} could not be labeled ${ready}; add the label by hand`);
+    return { applied: true, note: `${note}; could not relabel ${ready}` };
+  }
   return { applied: true, note: `${note}; relabeled ${ready}` };
 }
 
@@ -291,6 +311,7 @@ export function createDefaultFactoryActions(
   ctx: { paths: FactoryPaths; baseBranch: string; shipMerge: boolean; dryRun: boolean },
 ): FactoryActions {
   const factory = getFactoryConfig(config);
+  const releaseOptions = { projectDir: process.cwd(), repo: config.repo, baseBranch: ctx.baseBranch, releaseEvery: factory.ship.releaseEvery };
   return {
     now: () => new Date(),
     sleep: abortableSleep,
@@ -312,7 +333,13 @@ export function createDefaultFactoryActions(
     listShippable: () => listShippablePrs(config.repo, ctx.baseBranch, factory.ship.headPrefixes, {
       requiredChecks: factory.ship.adminMerge,
     }),
+    inspectRelease: () => inspectFactoryRelease(releaseOptions, ctx.dryRun),
+    createRelease: (due) => {
+      if (ctx.dryRun) throw new Error('Cannot create a release during a dry run');
+      return createFactoryRelease(releaseOptions, due);
+    },
     merge: (pr, admin) => mergeShippablePr(config.repo, pr, shipPolicyFor(factory, ctx.shipMerge), admin),
+    updateBranch: (pr) => updateShippablePrBranch(config.repo, pr),
     applyAnswer: (q) => applyIssueAnswer(config, q),
     preflight: async () => {
       const result = await runPreflight({
@@ -327,8 +354,8 @@ export function createDefaultFactoryActions(
       return result.passed;
     },
     prepare: async () => {
-      const { prepareCoordinatorCheckout } = await import('../commands/run.js');
-      await prepareCoordinatorCheckout(config);
+      const { warnIfProjectContextStale } = await import('../commands/run.js');
+      warnIfProjectContextStale(config);
     },
     defaultBranch: (() => {
       let cached: string | null | undefined;
@@ -340,10 +367,7 @@ export function createDefaultFactoryActions(
         return name || null;
       };
     })(),
-    closeIssue: (n) => {
-      closeIssue(config.repo, n, 'completed');
-      return true;
-    },
+    closeIssue: (n) => closeIssue(config.repo, n, 'completed'),
     emitEvent: emitFactoryEvent,
   };
 }
@@ -426,7 +450,7 @@ function ideaMeta(meta: Record<string, string>, drop: string[]): Record<string, 
 }
 
 function emptyMemory(): FactoryMemory {
-  return { owned: [], shipAsked: {}, mergedIssues: [] };
+  return { owned: [], shipAsked: {}, branchUpdates: {}, mergedIssues: [] };
 }
 
 /** The memory a previous supervisor persisted in state.json (empty when absent or unreadable). */
@@ -442,7 +466,19 @@ export function readFactoryMemory(statePath: string): FactoryMemory {
       for (const [k, v] of Object.entries(m.shipAsked)) if (typeof v === 'string') shipAsked[k] = v;
     }
     const mergedIssues = Array.isArray(m.mergedIssues) ? m.mergedIssues.filter((n) => Number.isInteger(n) && n > 0) : [];
-    return { owned, shipAsked, mergedIssues };
+    const branchUpdates: FactoryMemory['branchUpdates'] = {};
+    if (m.branchUpdates && typeof m.branchUpdates === 'object') {
+      for (const [pr, update] of Object.entries(m.branchUpdates)) {
+        if (!/^\d+$/.test(pr) || Number(pr) <= 0 || !update || typeof update.attemptedAt !== 'string'
+          || !Number.isFinite(Date.parse(update.attemptedAt))
+          || (update.previousHead !== undefined && typeof update.previousHead !== 'string')) continue;
+        branchUpdates[pr] = {
+          attemptedAt: update.attemptedAt,
+          ...(update.previousHead !== undefined ? { previousHead: update.previousHead } : {}),
+        };
+      }
+    }
+    return { owned, shipAsked, branchUpdates, mergedIssues };
   } catch {
     return emptyMemory();
   }
@@ -481,6 +517,34 @@ function shipGate(pr: ShipPr, owned: OwnedPr[], inFlightIssues: Set<number>): st
   if (headIssue !== undefined && inFlightIssues.has(headIssue)) return `issue #${headIssue} is still being worked on`;
   if (!findOwned(owned, pr)) return 'not a session PR this factory finished';
   return null;
+}
+
+function awaitingUpdatedChecks(pr: ShipPr, update: FactoryMemory['branchUpdates'][string] | undefined): boolean {
+  return update?.previousHead !== undefined
+    && (!update.previousHead || !pr.headRefOid || pr.headRefOid === update.previousHead || pr.checks !== 'success');
+}
+
+/** Apply persisted update throttling and require fresh CI, including in dry-run reports. */
+function decideRememberedShip(pr: ShipPr, policy: ShipPolicy, now: Date, memory: FactoryMemory, intervalSeconds: number): ShipDecision {
+  const update = memory.branchUpdates[pr.number];
+  // New CI gets its own timeout, independent of the PR's age. Checks remain
+  // mandatory after an update, even when ordinary PRs may merge without them.
+  const decision = update?.previousHead !== undefined
+    ? decideShip({ ...pr, createdAt: update.attemptedAt }, { ...policy, requireChecks: true }, now)
+    : decideShip(pr, policy, now);
+  if (decision.action === 'skip') return decision;
+  if (decision.action === 'update-branch') {
+    if (update && now.getTime() - Date.parse(update.attemptedAt) < intervalSeconds * 1000) {
+      return { action: 'wait', reason: 'branch update throttled until ship.interval_seconds has elapsed' };
+    }
+    // A crash can leave the persisted intent without ever calling gh. A still
+    // green BEHIND head may retry after the interval; this does not permit merging.
+    return decision;
+  }
+  if (decision.action !== 'ask' && awaitingUpdatedChecks(pr, update)) {
+    return { action: 'wait', reason: 'branch updated; waiting for a new head with successful CI checks' };
+  }
+  return decision;
 }
 
 function pendingIdeaCount(path: string): number {
@@ -660,11 +724,15 @@ async function dryRunFactory(config: Config, run: ResolvedFactoryRun, actions: F
           plan.ship.push({ pr: pr.number, action: 'skip', reason: gate });
           continue;
         }
-        const d = decideShip(pr, policy, now);
+        const d = decideRememberedShip(pr, policy, now, memory, run.factory.ship.intervalSeconds);
         plan.ship.push({ pr: pr.number, action: d.action, reason: d.action === 'ask' ? d.question : d.reason });
       }
     } catch (err) {
       plan.shipError = errorMessage(err);
+    }
+    if (run.factory.ship.releaseEvery > 0) {
+      try { plan.release = actions.inspectRelease(); }
+      catch (err) { plan.releaseError = errorMessage(err); }
     }
   }
 
@@ -687,6 +755,10 @@ async function dryRunFactory(config: Config, run: ResolvedFactoryRun, actions: F
   else if (plan.shipError) log.dry(`Shipper: could not list PRs (${plan.shipError})`);
   else if (plan.ship.length === 0) log.dry('Shipper: no open session PRs');
   for (const s of plan.ship) log.dry(`Ship PR #${s.pr}: ${s.action} — ${s.reason}`);
+
+  if (plan.release?.status === 'due') log.dry(`Would open release PR ${plan.release.plan.branch} into ${run.baseBranch} (local origin snapshot; no fetch)`);
+  else if (plan.release) log.dry(`Release: ${plan.release.reason}`);
+  if (plan.releaseError) log.dry(`Release: could not inspect (${plan.releaseError})`);
 
   return { status: 'dry-run', reason: 'dry run', ticks: 0, counts: emptyCounts(), dryRun: plan };
 }
@@ -727,6 +799,7 @@ async function superviseFactory(
   const { paths, factory } = run;
   mkdirSync(paths.stateDir, { recursive: true });
   const startNow = actions.now();
+  const isPidAlive = options.isPidAlive ?? defaultPidAlive;
   const supervisorLease = acquireLease(paths.stateDir, SUPERVISOR_LEASE_KEY, {
     owner: 'factory-supervisor',
     ttlSeconds: SUPERVISOR_LEASE_TTL_SECONDS,
@@ -734,11 +807,24 @@ async function superviseFactory(
     // while this one is alive; the TTL still frees it on other hosts.
     aliveOverridesTtl: true,
     now: startNow,
+    isPidAlive,
     meta: { baseBranch: run.baseBranch },
   });
   if (!supervisorLease) {
     const held = readLease(paths.stateDir, SUPERVISOR_LEASE_KEY);
     throw new Error(`factory already running (pid ${held?.pid ?? 'unknown'}${held?.hostname ? ` on ${held.hostname}` : ''})`);
+  }
+
+  // Publish our lease before checking the daemon, including overlapping starts.
+  try {
+    assertNoLiveDaemon({
+      ...DEFAULT_DAEMON_CONFIG,
+      ...config.daemon,
+      lock: { ...DEFAULT_DAEMON_CONFIG.lock, ...config.daemon?.lock },
+    }, { now: startNow, isPidAlive });
+  } catch (err) {
+    releaseLease(supervisorLease);
+    throw err;
   }
 
   const counts = emptyCounts();
@@ -905,7 +991,10 @@ async function superviseFactory(
     process.on('SIGTERM', onSignal);
   }
 
-  const writeState = (): void => {
+  const writeState = (): boolean => {
+    for (const pr of Object.keys(memory.branchUpdates)) {
+      if (!memory.owned.some((o) => o.pr === Number(pr) || prNumberFromUrl(o.url) === Number(pr))) delete memory.branchUpdates[pr];
+    }
     let openQuestions = 0;
     try { openQuestions = openQuestionCount(readQuestions(paths.questionsPath)); } catch { /* unreadable → 0 */ }
     const state: FactoryState = {
@@ -936,12 +1025,14 @@ async function superviseFactory(
       openQuestions,
       pendingIdeas: pendingIdeaCount(paths.inboxPath),
       recent: [...recent],
-      memory: { owned: memory.owned, shipAsked: memory.shipAsked, mergedIssues: [...mergedIssues] },
+      memory: { ...memory, mergedIssues: [...mergedIssues] },
     };
     try {
       writeJsonAtomic(paths.statePath, state);
+      return true;
     } catch (err) {
       log.warn(`Factory: could not write state (${errorMessage(err)})`);
+      return false;
     }
   };
 
@@ -1464,12 +1555,77 @@ async function superviseFactory(
       const issue = issues[0];
       let decision: ShipDecision;
       try {
-        decision = decideShip(pr, policy, now);
+        decision = decideRememberedShip(pr, policy, actions.now(), memory, factory.ship.intervalSeconds);
       } catch (err) {
         decisions.push({ pr: pr.number, action: 'skip', reason: `could not decide (${errorMessage(err)})` });
         continue;
       }
-      if (decision.action === 'merge') {
+      if (decision.action === 'update-branch') {
+        if (stopRequested || !refreshSupervisor()) {
+          decisions.push({ pr: pr.number, action: 'skip', reason: 'supervisor stopping' });
+          continue;
+        }
+        // Persist before the mutation: a crash after gh accepts it must not let a
+        // restart repeat the update or merge using checks from the old head.
+        const previousUpdate = memory.branchUpdates[pr.number];
+        const update = { attemptedAt: actions.now().toISOString(), previousHead: pr.headRefOid ?? '' };
+        memory.branchUpdates[pr.number] = update;
+        if (!writeState()) {
+          if (previousUpdate) memory.branchUpdates[pr.number] = previousUpdate;
+          else delete memory.branchUpdates[pr.number];
+          pending = true;
+          const error = 'could not persist branch update intent; retrying on the next ship pass';
+          decisions.push({ pr: pr.number, action: 'wait', reason: error });
+          record('ship.branch-update-failed', { pr: pr.number, updated: false, conflict: false, error });
+          continue;
+        }
+        let result: ReturnType<FactoryActions['updateBranch']>;
+        try {
+          result = actions.updateBranch(pr);
+        } catch (err) {
+          result = { updated: false, conflict: false, error: errorMessage(err) };
+        }
+        if (!result.updated) {
+          if (previousUpdate && awaitingUpdatedChecks(pr, previousUpdate)) {
+            // A stale snapshot can trigger a retry after the earlier update
+            // already succeeded. A no-op or failed retry cannot discharge its CI gate.
+            memory.branchUpdates[pr.number] = { ...previousUpdate, attemptedAt: update.attemptedAt };
+          } else if (result.conflict || !result.error) {
+            memory.branchUpdates[pr.number] = { attemptedAt: update.attemptedAt };
+          }
+          // Other errors can be lost responses to accepted updates. Retain the
+          // persisted intent until a later snapshot proves fresh CI succeeded.
+        }
+        if (result.updated) {
+          pending = true;
+          decisions.push({ pr: pr.number, action: 'update-branch', reason: decision.reason });
+          record('ship.branch-updated', { pr: pr.number, ...result });
+          log.info(`Factory ship: updated PR #${pr.number}; waiting for fresh CI`);
+        } else if (!result.conflict && !result.error) {
+          pending = true;
+          decisions.push({ pr: pr.number, action: 'branch-update-skipped', reason: 'branch already up-to-date; re-evaluate on the next ship pass' });
+          record('ship.branch-update-skipped', { pr: pr.number, ...result });
+          log.info(`Factory ship: PR #${pr.number} is already up-to-date; re-evaluating next pass`);
+        } else {
+          // Keep --until-idle alive for retryable failures under its existing cap.
+          if (!result.conflict) pending = true;
+          const error = result.error ?? 'branch update did not complete';
+          decisions.push({ pr: pr.number, action: 'branch-update-failed', reason: error });
+          record('ship.branch-update-failed', { pr: pr.number, ...result, error });
+          log.warn(`Factory ship: could not update PR #${pr.number} (${error})`);
+          if (result.conflict) {
+            const ownerIssue = findOwned(memory.owned, pr)?.issue;
+            askShip({
+              role: 'shipper',
+              key: `ship:${pr.number}:conflict`,
+              pr: pr.number,
+              ...(ownerIssue !== undefined ? { issue: ownerIssue } : {}),
+              question: `PR #${pr.number} has merge conflicts with ${pr.baseRefName}. Resolve them, or close and re-queue the issue?`,
+              context: `${pr.title}\n${pr.url}\n${error}`,
+            }, pr);
+          }
+        }
+      } else if (decision.action === 'merge') {
         if (stopRequested || !refreshSupervisor()) {
           decisions.push({ pr: pr.number, action: 'skip', reason: 'supervisor stopping' });
           continue;
@@ -1517,13 +1673,30 @@ async function superviseFactory(
         }, pr);
         decisions.push({ pr: pr.number, action: 'ask', reason: asked ? decision.key : `${decision.key} (already asked for this PR state)` });
       } else {
-        if (decision.action === 'wait' && (pr.checks === 'pending' || pr.checks === 'none')) pending = true;
+        const waitingForUpdate = memory.branchUpdates[pr.number] !== undefined
+          && pr.mergeStateStatus.toUpperCase() === 'BEHIND'
+          && memory.shipAsked[`ship:${pr.number}:conflict`] !== prSignature(pr);
+        if (decision.action === 'wait' && (pr.checks === 'pending' || pr.checks === 'none'
+          || memory.branchUpdates[pr.number]?.previousHead !== undefined || waitingForUpdate)) pending = true;
         decisions.push({ pr: pr.number, action: decision.action, reason: decision.reason });
       }
     }
     pendingChecks = pending;
     shipState = { lastRunAt, decisions };
     record('ship.pass', { prs: prs.length, merged: decisions.filter((d) => d.action === 'merge').length });
+    if (factory.ship.releaseEvery > 0 && !stopRequested && refreshSupervisor()) {
+      try {
+        const inspection = actions.inspectRelease();
+        const outcome = inspection.status === 'due' ? actions.createRelease(inspection) : inspection;
+        record(`release.${outcome.status}`, outcome);
+        if (outcome.status === 'created') log.success(`Factory release: opened ${outcome.plan.branch} — ${outcome.url}`);
+      } catch (err) {
+        const error = errorMessage(err);
+        record('release.error', { error });
+        log.warn(`Factory release: ${error}; retrying on the next ship pass`);
+        pendingChecks = true; // Keep --until-idle alive for retry under its existing cap.
+      }
+    }
   };
 
   const refreshDevLeases = (): void => {

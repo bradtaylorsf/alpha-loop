@@ -2,6 +2,7 @@
  * Agent Runner — spawn AI agents with real-time output streaming.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createWriteStream, type WriteStream } from 'node:fs';
 import { resolve, relative, isAbsolute } from 'node:path';
 import { log } from './logger.js';
@@ -36,6 +37,27 @@ export type AgentResult = {
   resultSubtype?: string;
   /** Whether the Claude stream-json result reported an error. */
   resultIsError?: boolean;
+  /** Sanitized classification for non-zero CLI exits. */
+  failure?: AgentFailure;
+};
+
+export type AgentFailureKind = 'authentication' | 'spawn' | 'timeout' | 'execution';
+
+/**
+ * Safe-to-log agent failure metadata. The fingerprint is deterministic but
+ * never contains raw CLI output, which can include account or endpoint data.
+ */
+export type AgentFailure = {
+  kind: AgentFailureKind;
+  fingerprint: string;
+  diagnostic: string;
+  durationMs: number;
+};
+
+export type AgentProbeResult = {
+  ok: boolean;
+  duration: number;
+  failure?: AgentFailure;
 };
 
 /**
@@ -101,6 +123,15 @@ const DEFAULT_RESULT_GRACE_MS = 60 * 1000;
 /** Time to wait for SIGTERM before forcing a stuck child down. */
 const FORCE_KILL_GRACE_MS = 5 * 1000;
 
+/** Codex exec JSONL item types that represent actual agent tool activity. */
+const CODEX_TOOL_ITEM_TYPES = new Set([
+  'command_execution',
+  'file_change',
+  'mcp_tool_call',
+  'collab_tool_call',
+  'web_search',
+]);
+
 export type AgentOptions = {
   agent: AgentType;
   model: string;
@@ -108,6 +139,8 @@ export type AgentOptions = {
   cwd: string;
   logFile?: string;
   verbose?: boolean;
+  /** Return only the final assistant response, excluding CLI logs and tool output. */
+  finalResponseOnly?: boolean;
   /** Timeout in milliseconds. Defaults to 30 minutes. */
   timeout?: number;
   /**
@@ -127,7 +160,25 @@ export type AgentOptions = {
    * frontier stage does not inherit a local-endpoint env from a prior stage.
    */
   env?: Record<string, string>;
+  /** Restrict the invocation to a stdout-only/read-only liveness check. */
+  textOnly?: boolean;
 };
+
+/** Resolve aliases to the CLI binary actually spawned. */
+export function agentCliCommand(agent: AgentType): string {
+  switch (agent) {
+    case 'claude':
+    case 'lmstudio':
+      return 'claude';
+    case 'codex':
+    case 'ollama':
+      return 'codex';
+    case 'opencode':
+      return 'opencode';
+    default:
+      throw new Error(`Unknown agent type: ${agent}`);
+  }
+}
 
 /**
  * Extra sandbox config the codex CLI needs when running inside a linked git
@@ -177,6 +228,10 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
       if (options.resume) args.push('--continue');
       args.push('-p');
       if (options.model) args.push('--model', options.model);
+      if (options.textOnly) {
+        args.push('--allowedTools', '', '--output-format', 'text');
+        return { command: agentCliCommand(options.agent), args };
+      }
       args.push(
         '--dangerously-skip-permissions',
         '--verbose',
@@ -185,7 +240,7 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
       if (options.maxTurns) {
         args.push('--max-turns', String(options.maxTurns));
       }
-      return { command: 'claude', args };
+      return { command: agentCliCommand(options.agent), args };
     }
     case 'codex':
     case 'ollama': {
@@ -196,6 +251,10 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
         args.push('exec');
       }
       if (options.model) args.push('--model', options.model);
+      if (options.textOnly) {
+        args.push('--sandbox', 'read-only');
+        return { command: agentCliCommand(options.agent), args };
+      }
       // codex-cli 0.154 removed --full-auto (deprecated since ~0.130 with
       // "use --sandbox workspace-write instead"). `codex exec resume` rejects
       // --sandbox, so the resume path sets the same policy via config.
@@ -205,16 +264,156 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
         args.push('--sandbox', 'workspace-write');
       }
       args.push(...codexSandboxArgs(options.cwd));
-      return { command: 'codex', args };
+      args.push('--json');
+      return { command: agentCliCommand(options.agent), args };
     }
     case 'opencode': {
       const args = ['run'];
       if (options.model) args.push('--model', options.model);
-      return { command: 'opencode', args };
+      if (options.textOnly) {
+        args.push('--agent', 'plan');
+        return { command: agentCliCommand(options.agent), args };
+      }
+      args.push('--format', 'json');
+      return { command: agentCliCommand(options.agent), args };
     }
     default:
       throw new Error(`Unknown agent type: ${options.agent}`);
   }
+}
+
+/** Codex emits one agent_message per progress note; only the last one of a completed turn is a result. */
+function codexFinalResponse(output: string): { text: string; isError: boolean } {
+  let text = '';
+  let completed = false;
+  let failed = false;
+  try {
+    for (const line of output.split('\n').filter((line) => line.trim())) {
+      const event: unknown = JSON.parse(line);
+      if (!event || typeof event !== 'object' || !('type' in event)) throw new Error('Invalid agent event');
+      const item = 'item' in event && event.item && typeof event.item === 'object' ? event.item : undefined;
+      if (event.type === 'turn.started') {
+        text = '';
+        completed = false;
+      }
+      if (event.type === 'turn.failed') failed = true;
+      if (event.type === 'turn.completed') completed = true;
+      if (event.type === 'item.completed' && item && 'type' in item && item.type === 'agent_message') {
+        text = 'text' in item && typeof item.text === 'string' ? item.text : '';
+        completed = false;
+      }
+    }
+  } catch {
+    failed = true;
+  }
+  return { text, isError: failed || !completed || !text.trim() };
+}
+
+/** OpenCode emits tool/progress events alongside text; only a stopped final step is a result. */
+function openCodeFinalResponse(output: string): { text: string; isError: boolean } {
+  const parts = new Map<string, string>();
+  let stopped = false;
+  let failed = false;
+  try {
+    for (const line of output.split('\n').filter((line) => line.trim())) {
+      const event: unknown = JSON.parse(line);
+      if (!event || typeof event !== 'object' || !('type' in event)) throw new Error('Invalid agent event');
+      const part = 'part' in event && event.part && typeof event.part === 'object' ? event.part : undefined;
+      if (event.type === 'error') failed = true;
+      if (event.type === 'step_start') {
+        parts.clear();
+        stopped = false;
+      }
+      if (event.type === 'text' && part && 'text' in part && typeof part.text === 'string') {
+        const id = 'id' in part && typeof part.id === 'string' ? part.id : String(parts.size);
+        parts.set(id, part.text);
+      }
+      if (event.type === 'step_finish') stopped = !!part && 'reason' in part && part.reason === 'stop';
+    }
+  } catch {
+    failed = true;
+  }
+  const text = [...parts.values()].join('');
+  return { text, isError: failed || !stopped || !text.trim() };
+}
+
+const AUTH_FAILURES: Array<{
+  pattern: RegExp;
+  fingerprint: string;
+  diagnostic: string;
+}> = [
+  {
+    pattern: /oauth session expired(?:.|\n)*could not be refreshed/i,
+    fingerprint: 'authentication:oauth-session-expired',
+    diagnostic: 'OAuth session expired and could not be refreshed',
+  },
+  {
+    pattern: /failed to authenticate/i,
+    fingerprint: 'authentication:failed',
+    diagnostic: 'Agent CLI authentication failed',
+  },
+  {
+    pattern: /(?:not logged in|please (?:run )?(?:the )?login|authentication required|unauthorized|invalid api key|api key (?:is )?(?:invalid|missing))/i,
+    fingerprint: 'authentication:credentials-required',
+    diagnostic: 'Agent CLI credentials are missing or invalid',
+  },
+];
+
+/**
+ * Normalize a non-zero agent exit into structured metadata without copying
+ * raw diagnostics (which may contain usernames, tokens, or endpoint URLs).
+ */
+export function classifyAgentFailure(
+  exitCode: number,
+  output: string,
+  durationMs: number,
+): AgentFailure | undefined {
+  if (exitCode === 0) return undefined;
+
+  const tail = output.slice(-4000);
+  for (const authFailure of AUTH_FAILURES) {
+    if (authFailure.pattern.test(tail)) {
+      return {
+        kind: 'authentication',
+        fingerprint: authFailure.fingerprint,
+        diagnostic: authFailure.diagnostic,
+        durationMs,
+      };
+    }
+  }
+
+  if (/failed to spawn\b/i.test(tail)) {
+    return {
+      kind: 'spawn',
+      fingerprint: 'spawn:failed',
+      diagnostic: 'Agent CLI could not be started',
+      durationMs,
+    };
+  }
+
+  if (tail.includes('[TIMEOUT]')) {
+    return {
+      kind: 'timeout',
+      fingerprint: 'timeout:agent',
+      diagnostic: 'Agent CLI did not respond before the timeout',
+      durationMs,
+    };
+  }
+
+  const normalized = tail
+    .toLowerCase()
+    .replace(/https?:\/\/\S+/g, '<url>')
+    .replace(/[\w.+-]+@[\w.-]+/g, '<email>')
+    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const digest = createHash('sha256').update(normalized || `exit:${exitCode}`).digest('hex').slice(0, 12);
+  return {
+    kind: 'execution',
+    fingerprint: `execution:${digest}`,
+    diagnostic: `Agent CLI exited with code ${exitCode}`,
+    durationMs,
+  };
 }
 
 /**
@@ -323,17 +522,22 @@ function defaultLocalEnv(agent: AgentType, model: string): Record<string, string
  * Spawn an AI agent with a prompt.
  * Streams output to terminal in real-time while capturing it.
  *
- * For Claude, uses stream-json format and parses it into readable log lines.
- * For other agents, captures raw stdout/stderr directly.
+ * Requests each CLI's JSONL format and normalizes usage, cost, model, final
+ * text, and tool telemetry. Malformed or unsupported output falls back to the
+ * captured raw stream.
  */
 export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
   const { command, args } = buildAgentArgs(options);
   const useStreamJson = command === 'claude' && args.includes('stream-json');
+  const useStructuredJson = useStreamJson
+    || args.includes('--json')
+    || (args.includes('--format') && args.includes('json'));
 
   log.info(`Agent: ${options.agent} | Model: ${options.model} | CWD: ${options.cwd}`);
 
   const startTime = Date.now();
   const chunks: Buffer[] = [];
+  const stdoutChunks: Buffer[] = [];
   let logStream: WriteStream | undefined;
 
   if (options.logFile) {
@@ -365,6 +569,7 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
     let parsedCostUsd: number | undefined;
     let parsedInputTokens: number | undefined;
     let parsedOutputTokens: number | undefined;
+    let parsedModel: string | undefined;
     let parsedResultSubtype: string | undefined;
     let parsedResultIsError = false;
     let sawStreamResult = false;
@@ -373,9 +578,13 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
     let forceKillTimer: NodeJS.Timeout | undefined;
     let pendingTerminationExitCode: number | undefined;
     let pendingTerminationOutput: string | undefined;
-    // Tool-use telemetry (per-stage metrics aggregation).
-    let toolUseCount = 0;
-    let toolErrorCount = 0;
+    // Tool IDs make item.started/item.completed pairs count as one call.
+    const toolUseIds = new Set<string>();
+    const toolErrorIds = new Set<string>();
+    const finalTextIds = new Set<string>();
+    let syntheticToolId = 0;
+    let syntheticTextId = 0;
+    let sawStructuredEvent = false;
 
     // Pipe prompt via stdin (like: echo "$prompt" | claude -p)
     child.stdin.write(options.prompt);
@@ -446,53 +655,144 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
       }, resultGraceMs);
     }
 
-    function processStreamJsonLine(stream: typeof child.stdout, line: string) {
+    function asRecord(value: unknown): Record<string, unknown> | undefined {
+      return value != null && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : undefined;
+    }
+
+    function numeric(value: unknown): number | undefined {
+      return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    }
+
+    function addUsage(usage: Record<string, unknown> | undefined): void {
+      if (!usage) return;
+      const input = numeric(usage.input_tokens ?? usage.input);
+      const output = numeric(usage.output_tokens ?? usage.output);
+      if (input !== undefined) parsedInputTokens = (parsedInputTokens ?? 0) + input;
+      if (output !== undefined) parsedOutputTokens = (parsedOutputTokens ?? 0) + output;
+    }
+
+    function appendFinalText(text: unknown, id?: unknown): void {
+      if (typeof text !== 'string' || !text.trim()) return;
+      const key = typeof id === 'string' && id ? id : `text-${syntheticTextId++}`;
+      if (finalTextIds.has(key)) return;
+      finalTextIds.add(key);
+      finalResultText = [finalResultText, text.trim()].filter(Boolean).join('\n');
+    }
+
+    function recordTool(id: unknown, failed = false): void {
+      const key = typeof id === 'string' && id ? id : `tool-${syntheticToolId++}`;
+      toolUseIds.add(key);
+      if (failed) toolErrorIds.add(key);
+    }
+
+    function emittedModel(obj: Record<string, unknown>, nested?: Record<string, unknown>): string | undefined {
+      const modelValue = obj.model ?? obj.model_id ?? obj.modelID ?? nested?.model ?? nested?.model_id ?? nested?.modelID;
+      if (typeof modelValue === 'string' && modelValue.trim()) return modelValue;
+      const modelObj = asRecord(modelValue);
+      const nestedId = modelObj?.modelID ?? modelObj?.model_id ?? modelObj?.id;
+      return typeof nestedId === 'string' && nestedId.trim() ? nestedId : undefined;
+    }
+
+    function processStructuredJsonLine(stream: typeof child.stdout, line: string) {
       if (!line) return;
 
-      // Extract the final result text and cost/token data for the return value
+      let logLine: string | null = null;
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
-        if (obj.type === 'result') {
-          sawStreamResult = true;
-          finalResultText = typeof obj.result === 'string' ? obj.result : '';
-          parsedResultSubtype = typeof obj.subtype === 'string' ? obj.subtype : undefined;
-          parsedResultIsError = obj.is_error === true || parsedResultSubtype?.startsWith('error') === true;
-          // Capture structured error info so transient/permanent classification
-          // still has something useful when Claude reports an empty error result.
-          if (parsedResultIsError) {
-            finalResultText = finalResultText || JSON.stringify(obj);
+        sawStructuredEvent = true;
+
+        if (options.agent === 'claude' || options.agent === 'lmstudio') {
+          if (obj.type === 'result') {
+            sawStreamResult = true;
+            finalResultText = typeof obj.result === 'string' ? obj.result : '';
+            parsedResultSubtype = typeof obj.subtype === 'string' ? obj.subtype : undefined;
+            parsedResultIsError = obj.is_error === true || parsedResultSubtype?.startsWith('error') === true;
+            // Capture structured error info so transient/permanent classification
+            // still has something useful when Claude reports an empty error result.
+            if (parsedResultIsError) {
+              finalResultText = finalResultText || JSON.stringify(obj);
+            }
+            if (typeof obj.total_cost_usd === 'number') {
+              parsedCostUsd = obj.total_cost_usd;
+            }
+            const usage = obj.usage as Record<string, unknown> | undefined;
+            if (usage) {
+              if (typeof usage.input_tokens === 'number') parsedInputTokens = usage.input_tokens;
+              if (typeof usage.output_tokens === 'number') parsedOutputTokens = usage.output_tokens;
+            }
+            startResultGraceTimer();
+          } else if (obj.type === 'assistant') {
+            const msg = obj.message as Record<string, unknown> | undefined;
+            const content = (msg?.content ?? []) as Array<Record<string, unknown>>;
+            for (const block of content) {
+              if (block.type === 'tool_use') recordTool(block.id);
+            }
+          } else if (obj.type === 'user') {
+            const msg = obj.message as Record<string, unknown> | undefined;
+            const content = (msg?.content ?? []) as Array<Record<string, unknown>>;
+            for (const block of content) {
+              if (block.type === 'tool_result' && block.is_error === true) {
+                recordTool(block.tool_use_id, true);
+              }
+            }
           }
-          // Parse cost from result block
-          if (typeof obj.total_cost_usd === 'number') {
-            parsedCostUsd = obj.total_cost_usd;
+          logLine = formatStreamJsonLine(line);
+        } else if (options.agent === 'codex' || options.agent === 'ollama') {
+          const item = asRecord(obj.item);
+          const isToolItem = typeof item?.type === 'string' && CODEX_TOOL_ITEM_TYPES.has(item.type);
+          parsedModel = emittedModel(obj, item) ?? parsedModel;
+          if (obj.type === 'turn.completed') {
+            addUsage(asRecord(obj.usage));
+            const totalCost = numeric(obj.total_cost_usd);
+            const incrementalCost = numeric(obj.cost_usd ?? obj.cost);
+            if (totalCost !== undefined) parsedCostUsd = totalCost;
+            else if (incrementalCost !== undefined) parsedCostUsd = (parsedCostUsd ?? 0) + incrementalCost;
           }
-          // Parse token usage from result block
-          const usage = obj.usage as Record<string, unknown> | undefined;
-          if (usage) {
-            if (typeof usage.input_tokens === 'number') parsedInputTokens = usage.input_tokens;
-            if (typeof usage.output_tokens === 'number') parsedOutputTokens = usage.output_tokens;
+          if (item?.type === 'agent_message') {
+            appendFinalText(item.text, item.id);
+            logLine = typeof item.text === 'string' ? item.text : null;
+          } else if (isToolItem && item && obj.type === 'item.started') {
+            recordTool(item.id);
+          } else if (isToolItem && item && obj.type === 'item.completed') {
+            const exitCode = numeric(item.exit_code);
+            const failed = item.status === 'failed'
+              || item.status === 'declined'
+              || item.error != null
+              || (exitCode != null && exitCode !== 0);
+            recordTool(item.id, failed);
           }
-          startResultGraceTimer();
-        } else if (obj.type === 'assistant') {
-          const msg = obj.message as Record<string, unknown> | undefined;
-          const content = (msg?.content ?? []) as Array<Record<string, unknown>>;
-          for (const block of content) {
-            if (block.type === 'tool_use') toolUseCount++;
+        } else if (options.agent === 'opencode') {
+          const part = asRecord(obj.part);
+          parsedModel = emittedModel(obj, part) ?? parsedModel;
+          if (part?.type === 'text' || obj.type === 'text') {
+            appendFinalText(part?.text ?? obj.text, part?.id ?? obj.id);
+            const text = part?.text ?? obj.text;
+            logLine = typeof text === 'string' ? text : null;
           }
-        } else if (obj.type === 'user') {
-          const msg = obj.message as Record<string, unknown> | undefined;
-          const content = (msg?.content ?? []) as Array<Record<string, unknown>>;
-          for (const block of content) {
-            if (block.type === 'tool_result' && block.is_error === true) toolErrorCount++;
+          if (part?.type === 'tool' || obj.type === 'tool_use') {
+            const state = asRecord(part?.state);
+            const metadata = asRecord(state?.metadata);
+            const exitCode = numeric(metadata?.exit ?? metadata?.exitCode ?? metadata?.exit_code);
+            const failed = state?.status === 'error'
+              || state?.status === 'failed'
+              || state?.error != null
+              || (exitCode != null && exitCode !== 0);
+            recordTool(part?.callID ?? part?.id ?? obj.id, failed);
+          }
+          if (part?.type === 'step-finish' || obj.type === 'step_finish') {
+            addUsage(asRecord(part?.tokens ?? obj.tokens));
+            const cost = numeric(part?.cost ?? obj.cost);
+            if (cost !== undefined) parsedCostUsd = (parsedCostUsd ?? 0) + cost;
           }
         }
       } catch { /* not valid JSON, ignore */ }
 
-      const formatted = formatStreamJsonLine(line);
-      if (formatted) {
-        const logLine = formatted + '\n';
-        if (options.verbose) process.stderr.write(logLine);
-        writeToLog(stream, logLine);
+      if (logLine) {
+        const formattedLine = logLine + '\n';
+        if (options.verbose) process.stderr.write(formattedLine);
+        writeToLog(stream, formattedLine);
       }
     }
 
@@ -501,6 +801,7 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
      */
     const handleStreamJson = (stream: typeof child.stdout) => (data: Buffer) => {
       chunks.push(data);
+      if (options.finalResponseOnly) stdoutChunks.push(data);
       lineBuffer += data.toString();
 
       // Process complete lines
@@ -508,11 +809,11 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
       while ((newlineIdx = lineBuffer.indexOf('\n')) !== -1) {
         const line = lineBuffer.slice(0, newlineIdx).trim();
         lineBuffer = lineBuffer.slice(newlineIdx + 1);
-        processStreamJsonLine(stream, line);
+        processStructuredJsonLine(stream, line);
       }
     };
 
-    if (useStreamJson) {
+    if (useStructuredJson) {
       child.stdout.on('data', handleStreamJson(child.stdout));
       // stderr from Claude in stream-json mode is typically empty, but capture it
       child.stderr.on('data', handleRawData(child.stderr));
@@ -525,11 +826,17 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
     child.stdout.on('error', () => {});
     child.stderr.on('error', () => {});
 
+    /** Final assistant response only; null for Claude, whose result event already carries it. */
+    function finalResponse(): { text: string; isError: boolean } | null {
+      if (useStreamJson) return null;
+      const stdout = Buffer.concat(stdoutChunks).toString();
+      return command === 'opencode' ? openCodeFinalResponse(stdout) : codexFinalResponse(stdout);
+    }
+
     function getOutput() {
-      if (useStreamJson) {
-        // Return the parsed result text, not raw JSON
-        return finalResultText || Buffer.concat(chunks).toString();
-      }
+      if (options.finalResponseOnly) return finalResponse()?.text ?? finalResultText;
+      // Return the parsed result text, not raw JSON
+      if (useStructuredJson && finalResultText) return finalResultText;
       return Buffer.concat(chunks).toString();
     }
 
@@ -540,28 +847,34 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
       if (resultGraceTimer) clearTimeout(resultGraceTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       options.signal?.removeEventListener('abort', handleAbort);
-      if (useStreamJson && !sawStreamResult && lineBuffer.trim()) {
-        processStreamJsonLine(child.stdout, lineBuffer.trim());
+      if (useStructuredJson && lineBuffer.trim()) {
+        processStructuredJsonLine(child.stdout, lineBuffer.trim());
         lineBuffer = '';
+      }
+      if (options.finalResponseOnly) {
+        const final = finalResponse();
+        if (final ? final.isError : !sawStreamResult || !finalResultText.trim()) parsedResultIsError = true;
       }
       const finalOutput = output ?? getOutput();
       const duration = Date.now() - startTime;
       // Fall back to output-string classification when we didn't see structured
       // tool_result error blocks (e.g. non-stream-json agents like codex).
-      const toolErrorsFinal = toolErrorCount > 0
-        ? toolErrorCount
+      const toolErrorsFinal = sawStructuredEvent
+        ? toolErrorIds.size
         : classifyToolErrors(finalOutput).length;
       const result: AgentResult = {
         exitCode,
         output: finalOutput,
         duration,
-        model: options.model || undefined,
+        model: parsedModel || options.model || undefined,
         costUsd: parsedCostUsd,
         inputTokens: parsedInputTokens,
         outputTokens: parsedOutputTokens,
-        toolCalls: toolUseCount,
+        toolCalls: toolUseIds.size,
         toolErrors: toolErrorsFinal,
       };
+      const failure = classifyAgentFailure(exitCode, finalOutput, duration);
+      if (failure) result.failure = failure;
       if (parsedResultSubtype !== undefined) result.resultSubtype = parsedResultSubtype;
       if (parsedResultIsError) result.resultIsError = true;
       if (logStream) {
@@ -595,4 +908,29 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
       finish(1, `Failed to spawn ${command}: ${err.message}`);
     });
   });
+}
+
+/**
+ * Run a short, text-only prompt before session creation to prove the selected
+ * CLI can authenticate and answer without gaining write-capable tools.
+ */
+export async function probeAgentLiveness(
+  options: Pick<AgentOptions, 'agent' | 'model' | 'cwd' | 'env'> & { timeout?: number },
+): Promise<AgentProbeResult> {
+  const result = await spawnAgent({
+    ...options,
+    prompt: 'Reply with exactly: ping. Do not use tools.',
+    textOnly: true,
+    timeout: options.timeout ?? 10_000,
+  });
+
+  if (result.exitCode === 0) {
+    return { ok: true, duration: result.duration };
+  }
+
+  return {
+    ok: false,
+    duration: result.duration,
+    failure: result.failure ?? classifyAgentFailure(result.exitCode, result.output, result.duration),
+  };
 }

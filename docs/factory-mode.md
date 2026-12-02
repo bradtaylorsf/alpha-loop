@@ -19,10 +19,12 @@ open.
 ## Quick start
 
 ```bash
-alpha-loop factory idea "Let the shipper auto-rebase PRs that fall behind master"
+alpha-loop factory idea "Add a post-merge smoke test for session PRs"
 alpha-loop factory --dry-run          # show what the next tick would ingest, dispatch, and ship
 alpha-loop factory --developers 3     # run continuously
 alpha-loop factory status             # in another terminal
+alpha-loop factory status --watch     # refresh every 5 seconds; Ctrl-C exits the view
+alpha-loop factory status --watch 2   # refresh every 2 seconds
 alpha-loop factory questions          # what the factory needs from you
 alpha-loop factory answer Q-20261104-001 "Yes — allow admin merge for session PRs"
 ```
@@ -39,7 +41,7 @@ alpha-loop factory --epic 454 --base feat/factory-mode --developers 3 --until-id
 alpha-loop factory [--developers n] [--epic <ids>] [--once] [--until-idle] [--max-ticks n]
                    [--max-runtime <min>] [--no-pm] [--no-ship] [--ship-merge] [--base <branch>]
                    [--dry-run] [--verbose]
-alpha-loop factory status [--json]
+alpha-loop factory status [--json | --watch [seconds]]
 alpha-loop factory idea <text...>
 alpha-loop factory questions [--all]
 alpha-loop factory answer <id> <text...>
@@ -57,6 +59,35 @@ Flags override the `factory:` config block for one run. How the run ends:
 
 Only one supervisor runs per state directory. A second one exits with `factory already running (pid N)`
 and exit code 2.
+
+The factory also refuses to start while a live daemon lock exists (`.alpha-loop/daemon.lock`
+by default, or the configured `daemon.lock.path`). Conversely, the daemon refuses to start
+while the factory supervisor lease at `<factory.state_dir>/factory.lock` is live. Both
+errors include the owning PID and lock path; stop the running coordinator before starting
+the other. Stale competing locks are left untouched and produce one warning at startup.
+Permission or I/O errors reading the competing lock stop startup.
+`factory --dry-run` remains available while the daemon runs. Keep daemon locking enabled:
+`daemon --no-lock` checks an existing factory lease but leaves no lock for a later factory
+start to detect.
+
+### Watching status
+
+`alpha-loop factory status` prints one snapshot. Add `--watch` to refresh immediately and every
+5 seconds, or `--watch 2` for a custom interval in seconds (fractional values are supported, from
+0.001 to 2147483.647). The view shows worker IDs, roles, issues or PM ideas, PIDs, elapsed times,
+and each worker's last nonblank log line, followed by log paths. It also retains the supervisor,
+base branch, last plan, counts, and ship decisions, and shows open question ages, answered questions
+waiting to be applied, the pending idea count, and the last five recorded factory events.
+
+Each refresh reads at most the final 4 KiB of each worker log. Missing or empty logs show `-`;
+an overlong line cut off by that window starts with `…`. Long log lines are shortened for display.
+Events come from `state.json`, not a scan of `events.jsonl`.
+
+On a terminal, watch redraws the view. Redirected output appends complete plain-text snapshots:
+`alpha-loop factory status --watch 2 > factory-status.log`. It keeps watching when the supervisor
+is absent or stopped; any workers in a stopped snapshot are labeled as last recorded. Ctrl-C
+(SIGINT) or SIGTERM exits only the status view, without stopping the supervisor or workers.
+`--json` remains a one-shot snapshot without log tails and cannot be combined with `--watch`.
 
 ### Each tick
 
@@ -128,7 +159,7 @@ PR (remembered in `state.json` across restarts). It never touches session PRs fr
 | Changes requested | ask you — never admin-merged |
 | Review required | ask you, or merge with `--admin` when `ship.admin_merge: true` **and** every required status check of the base branch has reported success on the head |
 | Blocked by branch protection for another reason | wait; ask once older than `ship.checks_timeout_minutes` |
-| Behind base | wait |
+| Behind base, checks successful and mergeable, with review safeguards satisfied | update the PR branch by merging the base into it, then wait for fresh CI (only when `ship.merge: true` or `--ship-merge`) |
 | Green and clean | merge (only when `ship.merge: true` or `--ship-merge`), then re-read and require `MERGED` |
 
 A question you answer or dismiss is not asked again until the PR's state (head commit, checks,
@@ -136,7 +167,139 @@ mergeability, review) changes. After merging into a base branch that is not the 
 branch, the shipper closes the PR's issues itself (GitHub only honors `Closes #N` on the default
 branch), so dependent issues can dispatch.
 
-`ship.merge` defaults to `false`. Out of the box the shipper only reports what it would merge.
+Behind PRs are updated with `gh pr update-branch` using its default merge strategy, regardless of
+`ship.merge_method`; the shipper never rebases or force-pushes for a branch update. Each PR gets at
+most one update attempt per `ship.interval_seconds`, including failed attempts and ship passes
+triggered by developer completion. Update attempts and their outcomes are recorded in factory events.
+A conflict raises the existing `ship:<n>:conflict` question for the owning issue; other update errors
+are logged and retried after the interval. `--until-idle` keeps polling through these retries under
+its existing 30-minute limit. If `gh` reports that the branch is already current, the shipper records
+a skipped update and re-evaluates the next snapshot without requiring a head change.
+An earlier update's fresh-CI requirement survives a failed or skipped retry. An error with an
+uncertain outcome also retains that requirement, since GitHub may have accepted the update before
+the connection failed. If the update intent cannot be saved to `state.json`, the shipper waits and
+retries without updating the branch.
+
+After an update, the shipper keeps ownership and waits until a later snapshot has a different head
+commit and successful checks. Old green checks, missing checks and pending checks cannot authorize
+a merge, even with `ship.require_checks: false`. CI may already have passed on the new head when it
+is first observed. The attempt time and pre-update head are saved in `state.json` across restarts;
+`--until-idle` keeps polling for fresh CI under its existing 30-minute limit.
+Missing checks and branch-protection waits use the latest update attempt as their timeout origin,
+so an old PR gets time for new CI to start. If no checks appear within `ship.checks_timeout_minutes`,
+the shipper raises the existing no-checks question, including when `ship.require_checks: false`.
+If a saved update attempt left the head unchanged and still green and BEHIND (for example, a crash
+before calling `gh`), the shipper may retry the update after the interval. It still cannot merge
+using the pre-update head's checks.
+
+`ship.merge` defaults to `false`. Out of the box the shipper only reports what it would merge or
+update; it makes neither mutation. Release PR creation is a separate opt-in (`release_every`).
+`--dry-run` also makes no branch updates.
+
+### Release cadence
+
+Set `factory.ship.release_every: 5` to open a release PR once five releasable commits have landed
+since the last reachable stable semver tag. The default is `0` (disabled). This explicit opt-in works
+with `ship.merge: false`; that setting still controls only session branch updates and merges.
+`ship.enabled: false` or `--no-ship` disables release inspection and creation too.
+
+Each due ship pass checks releases after processing session PRs, even if there were no session PRs.
+It fetches the configured base (`--base`, otherwise `base_branch`) from `origin` and tags under the
+repository Git lock, then plans from a captured remote-base commit. It never uses the checkout's
+`HEAD` as the release base. Commit messages count once, regardless of body length. Empty messages,
+merge commits/wrappers and `chore(release): release vX.Y.Z` version stamps do not count; docs, chores
+and release-maintenance commits do.
+`BREAKING CHANGE` or `type(scope)!:` takes precedence (major), then `feat:` (minor), otherwise patch.
+Tags may have an optional `v`; prerelease and non-semver tags are ignored. No tag starts at `0.0.0`.
+
+A due release stamps only `package.json` in a dedicated temporary worktree, commits the version and
+release notes, pushes `chore/release-vX.Y.Z`, and opens a PR against that factory base. The shared
+checkout's branch, index and tracked files are untouched. The worktree is removed on success or
+failure. Git/gh operations are sequential, with shared ref/worktree mutations using the Git lock.
+
+Any open `chore/release-*` PR, including drafts and PRs targeting other bases, suppresses creation.
+The query covers every page and fails closed. The shipper rechecks before opening the PR. If pushing
+succeeded but PR creation failed, the next pass can reuse that exact release commit after verifying
+its metadata, ancestry and package-only change; it never force-pushes an existing release branch.
+A merged `chore(release): release vX.Y.Z` commit without its tag defers the next release while CI
+publishes. Other `chore(release):` maintenance commits do not trigger this wait.
+Outcomes and errors are recorded as `release.*` factory events; transient failures retry on later
+ship passes (with the existing idle-wait cap when using `--until-idle`).
+
+`--dry-run` reports a proposal from locally available `origin/<base>` and tags, which may be stale.
+It makes no fetches, locks, worktrees, commits, pushes or PR writes; missing local refs are reported
+as an inspection error. Release PRs never become factory-owned session PRs and are not auto-merged
+by this path. Review and merge them normally. CI remains responsible for publishing when merged
+to its configured release branch (`master` in this repository); using `--base feat/factory-mode`
+does not change CI's release trigger. The factory never runs `npm publish` or `pnpm release`.
+
+### Verifying shipper changes
+
+From the Alpha Loop repository root, run:
+
+```bash
+pnpm run verify:factory-ship
+```
+
+This runs the shipper decision matrix and supervisor tests with mocked GitHub actions, then builds
+TypeScript. The tests cover BEHIND branch updates, fresh-CI waits, throttling, restart recovery,
+conflict questions, and report-only behavior. The script uses `pnpm exec jest` so Jest receives
+`--runTestsByPath` directly; `pnpm test --runTestsByPath ...` is rejected by pnpm 9 before tests run.
+
+### Independent PR review (library API)
+
+`src/lib/factory-review.ts` exports `reviewPr(config, prNumber, { spawn?, cwd? })`. It reviews the
+complete session PR diff from the merge base to the captured head, using the PR's actual base
+branch. It clones through `gh repo clone`, honoring the configured Git protocol and authentication.
+It runs in a temporary standalone clone with independent Git metadata, detached at that
+head, with its remote removed before the agent starts. It does not install dependencies or link
+environment files. The prompt requires inspection only: no fixes, commits, pushes, project scripts
+or agent-side GitHub writes. The checkout is removed on success or failure.
+
+The agent/model comes from `pipeline.review`, falling back to `reviewModel` and the top-level
+agent/model. The timeout uses `agent_timeout`, capped at 30 minutes. Tests can inject `spawn`;
+`cwd` defaults to the caller's working directory and is passed explicitly to GitHub operations.
+`config.dryRun` returns without spawning, cloning, or changing GitHub.
+
+The reviewer requests `AgentOptions.finalResponseOnly` from the shared runner. Claude uses its
+terminal result, Codex/Ollama use stdout without progress from stderr, and OpenCode uses JSON events
+from a completed final step. Missing or errored results cannot grant approval. Other runner callers
+retain their existing output behavior unless they opt in.
+
+The module owns the GitHub writes. It revokes any old `factory-reviewed` label before re-review,
+requires successful agent output, and rejects a changed head or base before publishing. It creates
+missing verdict labels and creates or updates one comment belonging to the authenticated user,
+identified by `<!-- alpha-loop:factory-review -->`. The comment records the reviewed head SHA,
+base SHA and findings. Only after the comment succeeds and the PR is checked again does it apply
+`factory-reviewed` (pass) or `factory-changes-requested` (block), removing the opposite label and
+preserving unrelated labels. Failures propagate to the caller without granting approval.
+
+`buildFactoryReviewPrompt(pr, diff)` and `parseFactoryReviewVerdict(output)` are pure helpers.
+The output must be strict JSON with exactly `verdict` (`pass` or `block`) and `findings` (an array).
+Each finding has `severity` (`critical`, `warning`, `info`), a nonempty `description`, and optional
+nonempty `file` and positive integer `line`. Critical and warning findings require `block`; only
+info findings or no findings require `pass`. Markdown fences, extra fields and inconsistent
+verdicts are rejected.
+
+`decideShip` accepts the optional `ShipPolicy.requireFactoryReview` flag (default disabled).
+When enabled, an otherwise eligible PR waits without `factory-reviewed`, or whenever
+`factory-changes-requested` is present, including when both labels exist. This gates normal merges,
+admin merges and branch updates; it does not bypass CI, conflicts or human review safeguards.
+
+Supervisor scheduling and YAML `ship.require_factory_review` wiring are still pending. Callers
+must serialize reviews of the same PR and invalidate approval/re-review when its head changes,
+including after a shipper branch update. Labels themselves are not bound to a commit: the recorded
+SHA and pre-publication checks do not make GitHub label updates atomic with head changes.
+
+To verify the reviewer and its shipper integration:
+
+```bash
+pnpm exec jest --runInBand --runTestsByPath tests/lib/factory-review.test.ts tests/lib/factory-ship.test.ts tests/lib/factory.test.ts
+pnpm build
+```
+
+These tests use a fake reviewer and mocked GitHub writes, plus a local Git fixture that checks the
+captured checkout/diff, cleanup, and preservation of the developer's repository.
 
 ## The two files you use
 
@@ -146,7 +309,7 @@ Both live under `.alpha-loop/factory/` by default (gitignored). You can point `i
 ### `inbox.md` — rough ideas in
 
 ```md
-- [ ] Let the shipper auto-rebase stale PRs
+- [ ] Add a post-merge smoke test for session PRs
 - [~] Being turned into issues right now          <!-- factory:id=I-3f2a1c -->
 - [x] Done → #512, #513                           <!-- factory:id=I-9b1e22 -->
 - [?] Needs your answer → Q-20261104-002           <!-- factory:id=I-77aa01 -->
@@ -230,16 +393,48 @@ notification logs. See [hosted events](hosted-events.md) for all destination for
   atomic rename. Two reclaimers can never both win.
 - **Shared `.git`.** Worktree creation, fetch and prune run under a repo-level file lock, so parallel
   workers do not fail on `.git` ref locks.
+- **Lease-gated worktree setup.** Before each checkout setup, a factory worker checks the issue lease
+  in the configured `state_dir`. Its issue number, worker ID (`ALPHA_LOOP_FACTORY_WORKER`), hostname
+  and worker PID must match, and the lease must be valid and live. Ownership is rechecked after
+  waiting for the Git lock and immediately before each destructive command, including resets of
+  resumed session branches. Only an owner may force-remove a conflicting worktree,
+  force-delete a local issue branch after failed reuse, or delete a disposable
+  remote issue branch. Other workers reuse existing local or remote work, including branches backing
+  open PRs. They create fresh work only after confirming the remote branch is absent; fetch, discovery
+  or recovery failures stop setup. Refusal errors identify the issue, branch and path: restore the
+  worker's valid lease ownership before retrying, or resolve the conflicting checkout with its owner.
+  Programmatic callers can explicitly set `SetupWorktreeOptions.allowDestructive: true`; it defaults
+  to `true` for backward compatibility outside factory mode. Saved and explicitly named branches
+  retain their existing protections even with permission.
+  Callers deriving permission from a lease also pass `checkDestructivePermission` to revalidate it
+  during setup; a previously granted boolean alone cannot detect a lease lost while waiting.
 - **Single writer.** Workers never write `inbox.md` or `questions.md`. They return results as JSON,
   and the supervisor writes both files atomically, re-reading them first so your edits are kept.
-- **Workers skip shared setup.** Asset sync, context refresh and preflight run once in the supervisor,
-  never in N workers at the same time.
+- **Workers skip shared setup.** Preflight runs once in the supervisor. Generated files (agent assets,
+  project context) are never written by the factory: not to the shared checkout, and not by workers,
+  because parallel session PRs would all conflict on them. If project context is stale the supervisor
+  warns and continues; run `alpha-loop scan` and merge the result into the base branch to refresh it.
+- **Issue PRs pass the merge gate.** Each issue PR merges into its session branch only after its GitHub
+  checks pass (`merge_gate`), so CI must run on pull requests into `session/**` branches, or set
+  `merge_gate.require_checks: false`.
 - **Shutdown.** SIGINT/SIGTERM stops dispatch, sends SIGTERM to workers, waits 60 s, then sends SIGKILL
   to any still running, and releases their leases and the supervisor lease. A second SIGINT sends
   SIGKILL immediately. An interrupted PM idea goes back to pending. Interrupted developer workers are
   not counted as failures and raise no questions.
 - **Timeouts.** A developer worker past `worker_timeout_minutes` gets SIGTERM, then SIGKILL 30 s later.
   Its lease is released and it is recorded as a failure with a `dev:N:failed` question.
+
+### Verify lease-gated worktree setup
+
+Run the build and the worktree suites, including the real Git fixtures for issue #452:
+
+```bash
+pnpm build && pnpm test -- --runTestsByPath tests/lib/worktree.test.ts tests/lib/worktree.integration.test.ts
+```
+
+The `--` forwards Jest options to the test script. Without it, pnpm 9 rejects
+`--runTestsByPath` before any tests run. The integration suite uses disposable local
+repositories to check branch tips, dirty-file preservation, remote recovery and permitted cleanup.
 
 ## Configuration
 
@@ -264,11 +459,12 @@ factory:
     timeout_seconds: 600
   ship:
     enabled: true
-    merge: false                # true = actually merge green PRs
+    merge: false                # true = update behind branches and merge green PRs
     admin_merge: false          # true = bypass a required review with --admin (required checks must pass)
     require_checks: true
     checks_timeout_minutes: 60
     interval_seconds: 300
+    release_every: 0             # N releasable commits per release PR; 0 = disabled
     merge_method: squash
     head_prefixes: [session/issue-]
 ```
@@ -276,8 +472,10 @@ factory:
 ## Known limits (tracked in epic #454)
 
 - GitHub rate-limit accounting is still per process (#444).
-- A PR that falls behind the base branch waits; auto-update is #445.
 - Issues stranded `in-progress` by a crashed worker are not reclaimed automatically yet (#446).
-- There is no independent reviewer role or post-merge QA role yet (#450, #451).
+- The independent reviewer library and ship policy gate are available; supervisor review scheduling
+  and YAML wiring are pending. There is no post-merge QA role yet (#451).
+- Developer workers do not verify a finished epic, because each one's branch holds only its own issue.
+  Once the epic's session PRs are merged, run `alpha-loop run --verify-only <epic>`.
 - On repos where the protected branch requires an approving review and the loop opens PRs under your
   own account, the shipper cannot merge into that branch without `ship.admin_merge`. It asks instead.

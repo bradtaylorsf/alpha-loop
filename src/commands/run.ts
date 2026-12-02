@@ -6,11 +6,13 @@ import { spawn } from 'node:child_process';
 import * as readline from 'node:readline';
 import { log } from '../lib/logger.js';
 import { exec, shellQuote } from '../lib/shell.js';
-import { loadConfig, assertSafeShellArg, resolveFactoryPaths, resolveStepConfig, type Config } from '../lib/config.js';
+import { loadConfig, assertSafeShellArg, resolveFactoryPaths, resolveRoutingStage, resolveStepConfig, type Config } from '../lib/config.js';
 import {
   pollIssues, listMilestones, listEpics, getEpicSubIssues, getIssueWithComments,
-  getMergedPRForIssue, updateEpicChecklist, commentIssue, closeIssue, labelIssue,
-  type Milestone, type Issue,
+  getMergedPRForIssue, getMergedPRMetadata, resolveCommitSha,
+  updateEpicChecklist, commentIssue, closeIssue, labelIssue,
+  updateProjectStatus,
+  type Milestone, type Issue, type MergedPullRequestMetadata,
 } from '../lib/github.js';
 import { buildEpicSummary, parseSubIssues } from '../lib/epics.js';
 import { verifyEpic } from '../lib/verify-epic.js';
@@ -18,23 +20,27 @@ import { processIssue, processBatch, finalizeQuickRun, runFullSuiteGate } from '
 import { isChangedTestScopeEnabled } from '../lib/testing.js';
 import {
   createSession,
+  createVerifySession,
   ensureSessionWorktree,
   finalizeSession,
   recordSessionBackgroundTaskError,
   recordSessionError,
   recordSessionIssue,
   recordSessionPolicyDecision,
+  recordEpicVerificationAudit,
   saveResult,
   transitionHumanFeedbackSessionStatus,
   recordSessionCleanup,
   transitionSessionStatus,
   updateSessionManifest,
+  writeEpicVerificationAuditArtifact,
+  type EpicVerificationAudit,
   type SessionContext,
   type SessionStage,
   type SessionStatus,
 } from '../lib/session.js';
 import { releaseSessionLock, SessionLockError } from '../lib/session-lock.js';
-import { cleanupWorktree, setupWorktree } from '../lib/worktree.js';
+import { allowDestructiveWorktreeSetup, cleanupWorktree, setupWorktree } from '../lib/worktree.js';
 import {
   extractLearnings,
   generateSessionSummary,
@@ -44,14 +50,21 @@ import {
 import { hasVision } from '../lib/vision.js';
 import { contextNeedsRefresh } from '../lib/context.js';
 import { runPreflight } from '../lib/preflight.js';
-import { syncAgentAssets, resolveHarnesses } from './sync.js';
+import { HARNESS_REGISTRY, syncAgentAssets, resolveHarnesses } from './sync.js';
 import { saveCapturedCase, detectFailureStep } from '../lib/eval.js';
 import { readGateResult, formatGateFindings } from '../lib/pipeline.js';
-import { spawnAgent } from '../lib/agent.js';
+import {
+  agentCliCommand,
+  buildEndpointEnv,
+  probeAgentLiveness,
+  spawnAgent,
+  type AgentFailure,
+  type AgentType,
+} from '../lib/agent.js';
 import { buildSessionReviewPrompt, type EpicPromptContext } from '../lib/prompts.js';
-import { writeTraceToSubdir } from '../lib/traces.js';
+import { runDir, writeTraceToSubdir } from '../lib/traces.js';
 import { validateGeneratedMarkdownForCommit } from '../lib/scan-validation.js';
-import { closeSync, openSync, readFileSync, existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { validateIssueQueue, printValidationReport, commentOnIncompleteIssues, parseDependencies, type ValidationReport } from '../lib/validation.js';
 import { hasLabel } from '../lib/labels.js';
 import { emitLifecycleEvent } from '../lib/events.js';
@@ -145,7 +158,8 @@ export type EpicExecutionFailureCode =
   | 'epic-run-error'
   | 'session-test-failed'
   | 'session-review-failed'
-  | 'quick-finalize-failed';
+  | 'quick-finalize-failed'
+  | 'agent-unavailable';
 
 export type EpicExecutionFailure = {
   code: EpicExecutionFailureCode;
@@ -344,7 +358,9 @@ async function pauseIssueForAutomationPolicy(args: {
   });
 
   if (!args.config.dryRun) {
-    labelIssue(args.config.repo, args.issue.number, 'needs-human-input', args.config.labelReady);
+    if (!labelIssue(args.config.repo, args.issue.number, 'needs-human-input', args.config.labelReady)) {
+      log.error(`Could not label issue #${args.issue.number} needs-human-input`);
+    }
     commentIssue(args.config.repo, args.issue.number, formatAutomationPolicyComment(args.decision));
   } else {
     log.dry(`Would label issue #${args.issue.number} needs-human-input and comment with automation policy reason`);
@@ -393,17 +409,18 @@ async function pauseIssueForAutomationPolicy(args: {
  * Check that required CLI tools are installed.
  * Also warns about optional tools (playwright-cli) that improve the pipeline.
  */
-function checkPrerequisites(config: Config): void {
+function checkPrerequisites(config: Config, selectedAgent: string = config.agent): void {
   const AGENT_INSTALL_URLS: Record<string, string> = {
     claude: 'https://claude.ai/code',
     codex: 'https://developers.openai.com/codex/cli/reference',
     opencode: 'https://github.com/sst/opencode',
   };
 
-  const agentUrl = AGENT_INSTALL_URLS[config.agent] ?? '';
-  const agentMsg = `${config.agent} CLI not found.${agentUrl ? ` Install: ${agentUrl}` : ''}`;
+  const agentUrl = AGENT_INSTALL_URLS[selectedAgent] ?? '';
+  const agentMsg = `${selectedAgent} CLI not found.${agentUrl ? ` Install: ${agentUrl}` : ''}`;
 
-  const safeAgent = assertSafeShellArg(config.agent, 'agent');
+  const cliCommand = agentCliCommand(selectedAgent as AgentType);
+  const safeAgent = assertSafeShellArg(cliCommand, 'agent');
 
   const tools = [
     { name: 'gh', message: 'GitHub CLI not found. Install: https://cli.github.com/' },
@@ -433,6 +450,34 @@ function checkPrerequisites(config: Config): void {
       log.warn('  Then run: playwright-cli install --skills');
     }
   }
+}
+
+async function assertAgentAvailable(config: Config): Promise<void> {
+  const implementStep = resolveStepConfig(config, 'implement');
+  checkPrerequisites(config, implementStep.agent);
+  const routedBuild = resolveRoutingStage(config, 'build');
+  const model = routedBuild?.model ?? implementStep.model;
+  const env = routedBuild?.endpoint
+    ? buildEndpointEnv(routedBuild.endpoint, model)
+    : undefined;
+
+  log.step(`Checking ${implementStep.agent} agent authentication`);
+  const probe = await probeAgentLiveness({
+    agent: implementStep.agent as AgentType,
+    model,
+    cwd: process.cwd(),
+    env,
+  });
+  if (probe.ok) return;
+
+  const diagnostic = probe.failure?.diagnostic ?? 'Agent CLI did not complete the liveness probe';
+  const message = `Agent liveness probe failed for ${implementStep.agent} (${model || 'default model'}): ${diagnostic}. ` +
+    'Re-authenticate or repair the configured agent CLI, then retry.';
+  throw new CommandExitError({
+    code: 'agent-unavailable',
+    message,
+    exitCode: 1,
+  });
 }
 
 /**
@@ -679,6 +724,7 @@ async function runEpicVerificationFlow(
   epicNum: number,
   config: Config,
   session: SessionContext | null,
+  options: { standalone?: boolean } = {},
 ): Promise<EpicVerificationFlowResult> {
   const epic = getIssueWithComments(config.repo, epicNum);
   if (!epic) {
@@ -708,23 +754,109 @@ async function runEpicVerificationFlow(
   }
 
   const subIssues: Issue[] = [];
-  const mergedPRUrls: Array<string | null> = [];
+  const mergedPRs: Array<MergedPullRequestMetadata | null> = [];
+  let unresolvedMergedPR: { issueNum: number; url: string } | null = null;
   for (const ref of refs) {
     const sub = getIssueWithComments(config.repo, ref.number);
     if (!sub) continue;
     subIssues.push(sub);
-    mergedPRUrls.push(getMergedPRForIssue(config.repo, ref.number));
+    const prUrl = getMergedPRForIssue(config.repo, ref.number);
+    if (!prUrl) {
+      mergedPRs.push(null);
+      continue;
+    }
+    const metadata = getMergedPRMetadata(config.repo, prUrl);
+    if (!metadata) {
+      unresolvedMergedPR ??= { issueNum: ref.number, url: prUrl };
+      mergedPRs.push(null);
+      continue;
+    }
+    mergedPRs.push(metadata);
   }
 
-  const logsDir = session?.logsDir
-    ?? join(process.cwd(), '.alpha-loop', 'sessions', `verify-${epicNum}-${Date.now()}`, 'logs');
+  const verificationSessionDir = session?.resultsDir
+    ?? join(process.cwd(), '.alpha-loop', 'sessions', `verify-${epicNum}-${Date.now()}`);
+  const logsDir = session?.logsDir ?? join(verificationSessionDir, 'logs');
 
   if (!session) {
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(logsDir, { recursive: true });
   }
 
-  const result = await verifyEpic({ epic, subIssues, mergedPRUrls }, config, logsDir);
+  // A standalone --verify-only run owns a dedicated verify session (status and
+  // verdict live in its manifest), but its audit stays the documented
+  // epic-verification.json artifact in that session's directory.
+  const persistAudit = (audit: EpicVerificationAudit): void => {
+    if (session && !options.standalone) {
+      const manifest = recordEpicVerificationAudit(session, audit);
+      if (!manifest) {
+        throw new Error(`Could not persist epic #${epicNum} verification audit in the session manifest`);
+      }
+      return;
+    }
+    const artifactPath = writeEpicVerificationAuditArtifact(verificationSessionDir, audit);
+    log.info(`Epic verification audit saved: ${artifactPath}`);
+  };
+
+  const pinnedRef = session?.branch ?? config.baseBranch;
+  const resolvedAt = new Date().toISOString();
+  const pinnedSha = resolveCommitSha(config.repo, pinnedRef);
+  const auditMergedPRs = subIssues.flatMap((issue, index) => {
+    const pr = mergedPRs[index];
+    return pr ? [{ issueNum: issue.number, url: pr.url, mergeCommitSha: pr.mergeCommitSha }] : [];
+  });
+  if (!pinnedSha) {
+    const message = `Could not resolve epic #${epicNum} verification ref '${pinnedRef}' to an immutable commit SHA`;
+    log.error(message);
+    persistAudit({
+      epicNumber: epicNum,
+      pinnedRef,
+      pinnedSha: null,
+      inspectedRef: null,
+      resolvedAt,
+      mergedPRs: auditMergedPRs,
+      verdict: 'unavailable',
+      verifiedAt: new Date().toISOString(),
+      agent: { resume: false, memoryMode: 'fresh' },
+      error: message,
+    });
+    return {
+      epicNumber: epicNum,
+      status: 'failure',
+      closedEpic: false,
+      failure: { code: 'epic-verification-failed', message, issueNum: epicNum, exitCode: 1 },
+    };
+  }
+
+  if (unresolvedMergedPR) {
+    const message = `Could not resolve the resulting merge commit for sub-issue #${unresolvedMergedPR.issueNum} PR ${unresolvedMergedPR.url}`;
+    log.error(message);
+    persistAudit({
+      epicNumber: epicNum,
+      pinnedRef,
+      pinnedSha,
+      inspectedRef: null,
+      resolvedAt,
+      mergedPRs: auditMergedPRs,
+      verdict: 'unavailable',
+      verifiedAt: new Date().toISOString(),
+      agent: { resume: false, memoryMode: 'fresh' },
+      error: message,
+    });
+    return {
+      epicNumber: epicNum,
+      status: 'failure',
+      closedEpic: false,
+      failure: { code: 'epic-verification-failed', message, issueNum: unresolvedMergedPR.issueNum, exitCode: 1 },
+    };
+  }
+
+  const result = await verifyEpic({
+    epic,
+    subIssues,
+    mergedPRs,
+    verificationTarget: { ref: pinnedRef, sha: pinnedSha, resolvedAt },
+  }, config, logsDir, session ? { telemetryDir: runDir(session.name) } : undefined);
+  persistAudit(result.audit);
 
   if (config.dryRun) {
     log.dry(`[verify-only] Would post comment on #${epicNum} (verdict=${result.verdict})`);
@@ -739,7 +871,22 @@ async function runEpicVerificationFlow(
 
   commentIssue(config.repo, epicNum, result.comment);
   if (result.verdict === 'pass') {
-    closeIssue(config.repo, epicNum, 'completed');
+    if (!closeIssue(config.repo, epicNum, 'completed')) {
+      const message = `Epic #${epicNum} passed verification but could not be closed`;
+      log.error(message);
+      return {
+        epicNumber: epicNum,
+        status: 'failure',
+        closedEpic: false,
+        verdict: result.verdict,
+        failure: {
+          code: 'epic-verification-failed',
+          message,
+          issueNum: epicNum,
+          exitCode: 1,
+        },
+      };
+    }
     log.success(`Epic #${epicNum} verified and closed`);
     return {
       epicNumber: epicNum,
@@ -748,7 +895,9 @@ async function runEpicVerificationFlow(
       verdict: result.verdict,
     };
   } else {
-    labelIssue(config.repo, epicNum, 'needs-human-input');
+    if (!labelIssue(config.repo, epicNum, 'needs-human-input')) {
+      log.error(`Epic #${epicNum} needs human review but could not be labeled needs-human-input`);
+    }
     log.warn(`Epic #${epicNum} needs human review: verdict=${result.verdict}`);
     return {
       epicNumber: epicNum,
@@ -905,6 +1054,29 @@ async function runIssueSession(
       : undefined;
   const queueContext = target.type === 'epic' ? target.queue : undefined;
   const activeMilestone = target.type === 'flat' ? target.activeMilestone : '';
+  const isFactoryWorker = options.factoryWorker !== undefined;
+  const refreshContextInSession = !isFactoryWorker && contextNeedsRefresh(process.cwd());
+
+  if (config.dryRun) {
+    if (config.autoMerge) {
+      log.dry('Would sync agent assets in the session worktree before run');
+      if (refreshContextInSession) {
+        log.dry('Would refresh project context and instructions in the session worktree');
+      }
+    } else if (refreshContextInSession) {
+      log.dry('Would stop because project context is stale and auto_merge is disabled');
+    } else {
+      log.dry('Would sync agent assets before run');
+    }
+  } else if (refreshContextInSession && !config.autoMerge) {
+    throw new CommandExitError({
+      code: 'project-context-refresh-required',
+      message: 'Project context is stale, but auto_merge is disabled so Alpha Loop cannot carry the ' +
+        'refresh on a reviewable session branch. Enable auto_merge or run "alpha-loop scan" on an issue branch.',
+    });
+  } else if (!config.autoMerge && !isFactoryWorker) {
+    syncProjectAgentAssets(config);
+  }
 
   if (target.type === 'issue') {
     log.info(`Processing targeted issue #${target.issue.number}: ${target.issue.title}`);
@@ -915,6 +1087,15 @@ async function runIssueSession(
     log.info(`Processing epic #${activeEpic}${activeEpicTitle ? ': ' + activeEpicTitle : ''}`);
   } else if (activeMilestone) {
     log.info(`Filtering issues by milestone: ${activeMilestone}`);
+  }
+
+  // This boundary must remain before createSession: a dead or unauthenticated
+  // CLI must not create session directories, branches, worktrees, or PR state.
+  if (!config.dryRun) {
+    await assertAgentAvailable(config);
+  } else {
+    const implementStep = resolveStepConfig(config, 'implement');
+    checkPrerequisites(config, implementStep.agent);
   }
 
   // Create session (named after epic or milestone if selected). Session names
@@ -954,11 +1135,20 @@ async function runIssueSession(
   try {
     if (config.autoMerge) {
       try {
-        // Factory developers open their session PR only at finalization. An
+        // Factory developers open their session PR only at finalization: an
         // early non-draft "session in progress" PR into the base branch would
         // look shippable (green CI on an empty commit) while work is underway.
-        if (options.factoryWorker !== undefined) await ensureSessionWorktree(session, config, { createDraftPr: false });
-        else await ensureSessionWorktree(session, config);
+        // They also skip generated-file preparation, because N parallel session
+        // PRs each carrying their own context refresh would all conflict.
+        await ensureSessionWorktree(session, config, isFactoryWorker
+          ? { createDraftPr: false }
+          : {
+            prepare: (worktreePath) => prepareSessionProjectFiles(
+              config,
+              worktreePath,
+              refreshContextInSession,
+            ),
+          });
       } catch (err) {
         const message = `Failed to set up session worktree: ${err instanceof Error ? err.message : err}`;
         log.error(message);
@@ -1016,57 +1206,84 @@ async function cleanupSessionWorktree(
 }
 
 /**
- * Generated-file preparation a coordinator (parallel epic queue, factory
- * supervisor) runs once in the shared checkout before spawning workers, which
- * skip it: sync agent assets to the harness dirs and refresh project context.
- * Throws CommandExitError('project-context-refresh-required') when refreshed
- * context must be reviewed and merged first.
+ * Startup check for the factory supervisor. Generated files are never written to
+ * the shared checkout, and factory workers do not refresh them either (parallel
+ * session PRs would conflict), so stale context is reported and the run goes on.
  */
-export async function prepareCoordinatorCheckout(config: Config): Promise<void> {
-  syncProjectAgentAssets(config);
-  await refreshProjectContext(config);
+export function warnIfProjectContextStale(config: Config): void {
+  if (!contextNeedsRefresh()) return;
+  log.warn('Project context is stale. Factory workers use it as committed; run "alpha-loop scan" ' +
+    `and merge the result into ${config.baseBranch} to refresh it.`);
 }
 
 function syncProjectAgentAssets(config: Config): void {
-  if (config.dryRun) {
-    log.dry('Would sync agent assets before run');
-    return;
-  }
-
   const syncResult = syncAgentAssets(resolveHarnesses(config.harnesses, config.agent));
   if (syncResult.synced) {
     log.success('Agent assets synced before run');
   }
 }
 
-async function refreshProjectContext(config: Config): Promise<void> {
-  if (!contextNeedsRefresh()) {
-    log.info('Project context is fresh');
-    return;
+function generatedSessionPaths(config: Config): string[] {
+  const paths = new Set<string>([
+    '.alpha-loop/context.md',
+    '.alpha-loop/templates/instructions.md',
+  ]);
+  for (const harness of resolveHarnesses(config.harnesses, config.agent)) {
+    const harnessConfig = HARNESS_REGISTRY[harness];
+    if (!harnessConfig) continue;
+    paths.add(harnessConfig.skillsDir);
+    if (harnessConfig.agentsDir) paths.add(harnessConfig.agentsDir);
+    if (harnessConfig.instructionsFile) paths.add(harnessConfig.instructionsFile);
   }
+  return Array.from(paths);
+}
 
-  if (config.dryRun) {
-    log.dry('Would refresh project context and instructions');
-    return;
-  }
-
-  log.info('Project context is stale or missing. Generating...');
-  const { scanCommand } = await import('./scan.js');
-  scanCommand();
-
-  const statusResult = exec('git status --porcelain .alpha-loop/ AGENTS.md CLAUDE.md');
-  if (!statusResult.stdout.trim()) {
-    if (contextNeedsRefresh()) {
+async function prepareSessionProjectFiles(
+  config: Config,
+  worktreePath: string,
+  refreshContext: boolean,
+): Promise<{ commitMessage: string; paths: string[] } | undefined> {
+  if (refreshContext) {
+    log.info('Project context is stale or missing. Generating in the session worktree...');
+    const { scanProject } = await import('./scan.js');
+    const scanResult = scanProject(worktreePath, config);
+    const backupPath = join(worktreePath, '.alpha-loop', 'templates', 'instructions.md.bak');
+    if (existsSync(backupPath)) unlinkSync(backupPath);
+    if (!scanResult.contextWritten || !scanResult.instructionsWritten) {
+      const missingOutputs = [
+        !scanResult.contextWritten ? 'project context' : '',
+        !scanResult.instructionsWritten ? 'managed instructions' : '',
+      ].filter(Boolean).join(' or ');
       throw new CommandExitError({
         code: 'project-context-refresh-required',
-        message: 'Project context refresh did not produce a fresh context file. ' +
-          'Run "alpha-loop scan", review the output, and commit it through a pull request before retrying.',
+        message: `Project context refresh did not produce fresh ${missingOutputs}. ` +
+          'Review the scan output and retry; no session branch or pull request was published.',
       });
     }
-    return;
+  } else {
+    log.info('Project context is fresh');
   }
 
-  const validation = validateGeneratedMarkdownForCommit(process.cwd(), statusResult.stdout);
+  const syncResult = syncAgentAssets(
+    resolveHarnesses(config.harnesses, config.agent),
+    { projectDir: worktreePath },
+  );
+  if (syncResult.synced) {
+    log.success('Agent assets synced in the session worktree before run');
+  }
+
+  const generatedPaths = generatedSessionPaths(config);
+  const pathspecs = generatedPaths.map((generatedPath) => shellQuote(generatedPath)).join(' ');
+  const statusResult = exec(`git status --porcelain -- ${pathspecs}`, { cwd: worktreePath });
+  if (statusResult.exitCode !== 0) {
+    throw new CommandExitError({
+      code: 'project-context-refresh-required',
+      message: `Could not inspect generated session files: ${statusResult.stderr || statusResult.stdout}`,
+    });
+  }
+  if (!statusResult.stdout.trim()) return undefined;
+
+  const validation = validateGeneratedMarkdownForCommit(worktreePath, statusResult.stdout);
   if (!validation.valid) {
     log.warn('Generated context/instructions failed validation:');
     for (const error of validation.errors) {
@@ -1074,17 +1291,23 @@ async function refreshProjectContext(config: Config): Promise<void> {
     }
     throw new CommandExitError({
       code: 'project-context-refresh-required',
-      message: 'Project context refresh failed validation. Fix the generated files on an issue branch ' +
-        'and commit them through a pull request before retrying.',
+      message: 'Generated project context or instructions failed validation. ' +
+        'No session branch or pull request was published; review the scan output and retry.',
     });
   }
 
-  throw new CommandExitError({
-    code: 'project-context-refresh-required',
-    message: 'Project context was refreshed and left uncommitted. Review the generated files, ' +
-      'commit them on an issue branch, and merge them through a pull request before retrying. ' +
-      `Alpha Loop will not push directly to ${config.baseBranch}.`,
-  });
+  const addResult = exec(`git add -A -- ${pathspecs}`, { cwd: worktreePath });
+  if (addResult.exitCode !== 0) {
+    throw new CommandExitError({
+      code: 'project-context-refresh-required',
+      message: `Could not stage validated generated session files: ${addResult.stderr || addResult.stdout}`,
+    });
+  }
+
+  return {
+    commitMessage: 'chore: refresh project context and agent assets',
+    paths: generatedPaths,
+  };
 }
 
 async function executeSessionRun(
@@ -1148,9 +1371,6 @@ async function executeSessionRun(
       waiting: true,
     };
   }
-
-  // Check prerequisites
-  checkPrerequisites(config);
 
   // Track active worktree for cleanup on signal
   let activeIssueNum: number | null = null;
@@ -1235,14 +1455,6 @@ async function executeSessionRun(
   process.on('SIGINT', handleSigint);
   process.on('SIGTERM', handleSigterm);
 
-  // Parallel queue workers and factory developer workers share a coordinator
-  // checkout. The coordinator performs generated-file preparation once before
-  // spawning them so workers only mutate their session worktrees.
-  const isParallelQueueWorker = options.queueContext !== undefined || options.factoryWorker !== undefined;
-  if (!isParallelQueueWorker) {
-    syncProjectAgentAssets(config);
-  }
-
   // Pre-flight test validation
   log.step('Running pre-flight test validation...');
   if (!config.skipPreflight && !config.skipTests) {
@@ -1312,12 +1524,6 @@ async function executeSessionRun(
     }
   }
 
-  // Refresh project metadata before queue discovery. If generated content changes,
-  // stop so it can be reviewed and merged through a normal branch/PR first.
-  if (!isParallelQueueWorker) {
-    await refreshProjectContext(config);
-  }
-
   // --- Fetch issue queue ---
   // When an epic is selected, the queue is its sub-issues in checklist order.
   // Otherwise, fetch via the usual project/label/milestone path and exclude
@@ -1382,6 +1588,7 @@ async function executeSessionRun(
   // must not add a second entry for each of them.
   const demotedQuickIssueNums = new Set<number>();
   let epicVerificationSummary: string | null = null;
+  let agentUnavailableFailure: AgentFailure | undefined;
 
   if (issues.length === 0) {
     log.info('No issues found. Nothing to do.');
@@ -1526,6 +1733,17 @@ async function executeSessionRun(
           if (runAbortController.signal.aborted) break;
           session.results.push(...results);
 
+          const unavailableResult = results.find((result) => (
+            result.failureReason === 'agent-unavailable'
+            && result.agentFailure !== undefined
+            && !isRecoveredRunResult(result)
+          ));
+          if (unavailableResult?.agentFailure) {
+            agentUnavailableFailure = unavailableResult.agentFailure;
+            log.error(`Agent unavailable — stopping session: ${agentUnavailableFailure.diagnostic}`);
+            break;
+          }
+
           // Flip epic checklist for each successful sub-issue.
           // Skipped in dry-run: `processIssue` returns status='success' when tests are
           // stubbed in dry-run, which would otherwise mutate the live epic body.
@@ -1534,7 +1752,9 @@ async function executeSessionRun(
             for (const r of results) {
               if (r.status !== 'success' || isRecoveredRunResult(r)) continue;
               try {
-                updateEpicChecklist(config.repo, activeEpic, r.issueNum, true);
+                if (!updateEpicChecklist(config.repo, activeEpic, r.issueNum, true)) {
+                  throw new Error('GitHub rejected the epic body update');
+                }
                 markEpicChecklistItem(epicChecklist, epicPromptContext, r.issueNum, true);
               } catch (err) {
                 const message = `Epic #${activeEpic} checklist update failed for sub-issue #${r.issueNum}: ${err instanceof Error ? err.message : err}`;
@@ -1584,6 +1804,8 @@ async function executeSessionRun(
         try {
           const wt = await setupWorktree({
             issueNum: issuesToProcess[0].number,
+            allowDestructive: allowDestructiveWorktreeSetup(config, issuesToProcess[0].number),
+            checkDestructivePermission: () => allowDestructiveWorktreeSetup(config, issuesToProcess[0].number),
             projectDir: process.cwd(),
             baseBranch: config.baseBranch,
             sessionBranch: session.branch,
@@ -1600,7 +1822,7 @@ async function executeSessionRun(
           issuesToProcess = [];
         }
       }
-      const quickProcessed: Array<{ number: number; title: string }> = [];
+      const quickProcessed: Array<{ number: number; title: string; labels?: string[] }> = [];
 
       for (const issue of issuesToProcess) {
         // Check duration limit before each issue
@@ -1633,14 +1855,24 @@ async function executeSessionRun(
             session,
             {
               signal: runAbortController.signal,
+              issueLabels: issue.labels,
               ...(epicPromptContext ? { epicContext: epicPromptContext } : {}),
               ...(quickWorktree ? { quickWorktree } : {}),
             },
           );
           if (runAbortController.signal.aborted) break;
           session.results.push(result);
+          if (
+            result.failureReason === 'agent-unavailable'
+            && result.agentFailure
+            && !isRecoveredRunResult(result)
+          ) {
+            agentUnavailableFailure = result.agentFailure;
+            log.error(`Agent unavailable — stopping session: ${agentUnavailableFailure.diagnostic}`);
+            break;
+          }
           if (quickWorktree && result.status === 'success' && !isRecoveredRunResult(result)) {
-            quickProcessed.push({ number: issue.number, title: issue.title });
+            quickProcessed.push({ number: issue.number, title: issue.title, labels: issue.labels });
           }
 
           // Flip the epic checklist box when this sub-issue succeeded.
@@ -1648,7 +1880,9 @@ async function executeSessionRun(
           // which would otherwise mutate the live epic body.
           if (activeEpic !== undefined && result.status === 'success' && !isRecoveredRunResult(result) && !config.dryRun) {
             try {
-              updateEpicChecklist(config.repo, activeEpic, issue.number, true);
+              if (!updateEpicChecklist(config.repo, activeEpic, issue.number, true)) {
+                throw new Error('GitHub rejected the epic body update');
+              }
               markEpicChecklistItem(epicChecklist, epicPromptContext, issue.number, true);
             } catch (err) {
               const message = `Epic #${activeEpic} checklist update failed for sub-issue #${issue.number}: ${err instanceof Error ? err.message : err}`;
@@ -1686,20 +1920,26 @@ async function executeSessionRun(
         // claim shipped work whose code never reached the session branch —
         // and the session PR would say "Closes #N" for unmerged issues.
         // Demote everything this pass failed to ship.
-        const demoteQuickResults = (): void => {
+        const demoteQuickResults = (
+          failureReason: PipelineResult['failureReason'] = 'permanent',
+          failure?: AgentFailure,
+        ): void => {
           for (const result of session.results) {
             if (!quickProcessed.some((q) => q.number === result.issueNum)) continue;
             if (result.status !== 'success' || isRecoveredRunResult(result)) continue;
             result.status = 'failure';
             result.testsPassing = false;
-            result.failureReason = 'permanent';
+            result.failureReason = failureReason;
+            if (failure) result.agentFailure = failure;
             demotedQuickIssueNums.add(result.issueNum);
             if (!config.dryRun) saveResult(session, result);
           }
           if (activeEpic !== undefined && !config.dryRun) {
             for (const q of quickProcessed) {
               try {
-                updateEpicChecklist(config.repo, activeEpic, q.number, false);
+                if (!updateEpicChecklist(config.repo, activeEpic, q.number, false)) {
+                  throw new Error('GitHub rejected the epic body update');
+                }
                 markEpicChecklistItem(epicChecklist, epicPromptContext, q.number, false);
               } catch (err) {
                 log.warn(`Could not un-flip epic #${activeEpic} checklist for #${q.number}: ${err instanceof Error ? err.message : err}`);
@@ -1707,42 +1947,76 @@ async function executeSessionRun(
             }
           }
         };
-        try {
-          const quickResult = await finalizeQuickRun({
-            issues: quickProcessed,
-            config,
-            session,
-            worktreePath: quickWorktree.path,
-            worktreeBranch: quickWorktree.branch,
-            epicNum: activeEpic,
-          });
-          quickFinalizeTestOutput = quickResult.testOutput;
-          // Attach the shared PR to each quick result so summaries and the
-          // session PR body reference it.
-          if (quickResult.prUrl) {
-            for (const result of session.results) {
-              if (!result.prUrl && quickProcessed.some((q) => q.number === result.issueNum)) {
-                result.prUrl = quickResult.prUrl;
-              }
+
+        if (agentUnavailableFailure) {
+          // Quick-mode successes are only plan+build results until the deferred
+          // test/PR pass merges them. Once the agent is unavailable, none of
+          // that work is shipped, so restore its queue state and preserve the
+          // shared branch instead of invoking the dead agent again.
+          demoteQuickResults('agent-unavailable', agentUnavailableFailure);
+          for (const issue of quickProcessed) {
+            try {
+              labelIssue(config.repo, issue.number, config.labelReady, 'in-progress');
+              updateProjectStatus(config.repo, config.project, config.repoOwner, issue.number, 'Todo');
+            } catch (err) {
+              log.warn(`Could not fully re-queue quick issue #${issue.number} after agent failure: ${err instanceof Error ? err.message : err}`);
             }
           }
-          if (!quickResult.testsPassing) {
-            const message = `Quick mode: deferred test pass failed after ${config.maxTestRetries} attempts — PR ${quickResult.prUrl ?? '(not created)'} left unmerged`;
-            failures.push({ code: 'quick-finalize-failed', message });
-            demoteQuickResults();
-            epicAbort = true; // skip epic verification on a known-broken state
-          } else if (config.autoMerge && !quickResult.merged) {
-            const message = `Quick mode: PR ${quickResult.prUrl ?? '(not created)'} could not be merged into ${session.branch}`;
+          try {
+            const cleanup = await cleanupWorktree({
+              issueNum: quickProcessed[0]?.number ?? 0,
+              projectDir: process.cwd(),
+              autoCleanup: config.autoCleanup,
+              preserveIfCommits: true,
+              worktreePath: quickWorktree.path,
+            });
+            recordSessionCleanup(session, {
+              status: cleanup.status,
+              worktreePath: cleanup.path,
+              reason: cleanup.reason,
+              at: new Date().toISOString(),
+            });
+          } catch (err) {
+            log.warn(`Could not preserve quick worktree after agent failure: ${err instanceof Error ? err.message : err}`);
+          }
+        } else {
+          try {
+            const quickResult = await finalizeQuickRun({
+              issues: quickProcessed,
+              config,
+              session,
+              worktreePath: quickWorktree.path,
+              worktreeBranch: quickWorktree.branch,
+              epicNum: activeEpic,
+            });
+            quickFinalizeTestOutput = quickResult.testOutput;
+            // Attach the shared PR to each quick result so summaries and the
+            // session PR body reference it.
+            if (quickResult.prUrl) {
+              for (const result of session.results) {
+                if (!result.prUrl && quickProcessed.some((q) => q.number === result.issueNum)) {
+                  result.prUrl = quickResult.prUrl;
+                }
+              }
+            }
+            if (!quickResult.testsPassing) {
+              const message = `Quick mode: deferred test pass failed after ${config.maxTestRetries} attempts — PR ${quickResult.prUrl ?? '(not created)'} left unmerged`;
+              failures.push({ code: 'quick-finalize-failed', message });
+              demoteQuickResults();
+              epicAbort = true; // skip epic verification on a known-broken state
+            } else if (config.autoMerge && !quickResult.merged) {
+              const message = `Quick mode: PR ${quickResult.prUrl ?? '(not created)'} could not be merged into ${session.branch}`;
+              failures.push({ code: 'quick-finalize-failed', message });
+              demoteQuickResults();
+              epicAbort = true;
+            }
+          } catch (err) {
+            const message = `Quick mode finalize failed: ${err instanceof Error ? err.message : err}`;
+            log.error(message);
             failures.push({ code: 'quick-finalize-failed', message });
             demoteQuickResults();
             epicAbort = true;
           }
-        } catch (err) {
-          const message = `Quick mode finalize failed: ${err instanceof Error ? err.message : err}`;
-          log.error(message);
-          failures.push({ code: 'quick-finalize-failed', message });
-          demoteQuickResults();
-          epicAbort = true;
         }
       } else if (quickWorktree && quickProcessed.length === 0 && !config.dryRun) {
         // Nothing succeeded — release the shared worktree (preserved if it
@@ -1789,6 +2063,97 @@ async function executeSessionRun(
     };
   }
 
+  if (agentUnavailableFailure) {
+    const affectedResult = session.results.find((result) => (
+      result.failureReason === 'agent-unavailable'
+      && !demotedQuickIssueNums.has(result.issueNum)
+      && !isRecoveredRunResult(result)
+    ));
+    const message = `Agent became unavailable during the session: ${agentUnavailableFailure.diagnostic}`;
+    failures.push({
+      code: 'agent-unavailable',
+      message,
+      issueNum: affectedResult?.issueNum,
+      exitCode: 1,
+    });
+    epicAbort = true;
+
+    const successfulResults = session.results.filter((result) => (
+      result.status === 'success' && !isRecoveredRunResult(result)
+    ));
+    if (successfulResults.length === 0) {
+      recordSessionError(session, {
+        issueNum: affectedResult?.issueNum,
+        stage: 'failed',
+        message,
+      });
+      transitionSessionStatus(session, 'failed', 'failed');
+      await emitLifecycleEvent({
+        config,
+        type: 'session.failed',
+        session,
+        context: {
+          error: message,
+          metadata: {
+            failure: {
+              kind: agentUnavailableFailure.kind,
+              fingerprint: agentUnavailableFailure.fingerprint,
+            },
+            successCount: 0,
+            issueCount: session.results.length,
+          },
+        },
+      });
+      log.error('Session stopped before any issue succeeded; skipping empty-session finalization');
+      process.off('SIGINT', handleSigint);
+      process.off('SIGTERM', handleSigterm);
+      return {
+        session,
+        sessionPrUrl: null,
+        failures,
+        verificationClosedEpic,
+        waiting: false,
+      };
+    }
+
+    // Preserve already-shipped work, but do not invoke any more agent-backed
+    // review, repair, learning, or verification stages after liveness is lost.
+    await drainSessionBackgroundTasks(session);
+    const finalizedPrUrl = await finalizeSession(session, config);
+    const sessionPrUrl = finalizedPrUrl ?? session.sessionPrUrl ?? null;
+    transitionSessionStatus(session, 'failed', 'failed', {
+      prUrl: sessionPrUrl,
+      sessionPrUrl,
+    });
+    await emitLifecycleEvent({
+      config,
+      type: 'session.failed',
+      session,
+      context: {
+        prUrl: sessionPrUrl,
+        error: message,
+        metadata: {
+          failure: {
+            kind: agentUnavailableFailure.kind,
+            fingerprint: agentUnavailableFailure.fingerprint,
+          },
+          successCount: successfulResults.length,
+          issueCount: session.results.length,
+        },
+      },
+    });
+    log.error(`Session stopped after ${successfulResults.length} issue(s) succeeded; remaining work was not attempted`);
+    process.off('SIGINT', handleSigint);
+    process.off('SIGTERM', handleSigterm);
+    return {
+      session,
+      sessionPrUrl,
+      failures,
+      verificationClosedEpic,
+      waiting: false,
+    };
+  }
+
   // Changed scope keeps per-issue runs focused, so require one aggregate full
   // suite pass before epic verification, post-session review, and finalization.
   // Quick mode already runs this same gate inside finalizeQuickRun.
@@ -1825,7 +2190,12 @@ async function executeSessionRun(
   if (activeEpic !== undefined && !epicAbort && !config.dryRun) {
     try {
       const remaining = epicChecklist.filter((r) => !r.checked);
-      if (remaining.length === 0) {
+      if (remaining.length === 0 && options.factoryWorker !== undefined) {
+        // Verification is pinned to one ref, and a factory worker's session branch
+        // holds only its own issue: siblings live on other, maybe unshipped,
+        // branches. Verifying here would fail a finished worker over their code.
+        log.info(`Epic #${activeEpic}: all sub-issues are done — after their session PRs ship, verify with: alpha-loop run --verify-only ${activeEpic}`);
+      } else if (remaining.length === 0) {
         log.step(`All sub-issues of epic #${activeEpic} are complete — running verification pass`);
         const verification = await runEpicVerificationFlow(activeEpic, config, session);
         verificationClosedEpic = verification.closedEpic;
@@ -1863,6 +2233,7 @@ async function executeSessionRun(
     // quick-finalize-failed entry — a per-issue duplicate is manifest noise.
     if (demotedQuickIssueNums.has(result.issueNum)) continue;
     if (result.status === 'failure' && !isRecoveredRunResult(result)) {
+      if (result.failureReason === 'agent-unavailable') continue;
       const transient = result.failureReason === 'transient';
       failures.push({
         code: transient ? 'transient-stop' : 'pipeline-failure',
@@ -3183,13 +3554,6 @@ async function runEpicQueue(config: Config, options: RunOptions): Promise<void> 
     return;
   }
 
-  if (parallelLimit !== undefined) {
-    // Shared generated assets and context live in the coordinator checkout.
-    // Prepare them once before children begin worktree-only execution.
-    syncProjectAgentAssets(config);
-    await refreshProjectContext(config);
-  }
-
   const scheduledWaves = parallelLimit !== undefined
     ? buildEpicQueueWaves(validation.entries)
     : validation.entries.map((entry) => [entry]);
@@ -3397,7 +3761,41 @@ export async function runCommand(options: RunOptions): Promise<void> {
         });
       }
       log.step(`Running verify-only pass for epic #${options.verifyOnly}`);
-      const verification = await runEpicVerificationFlow(options.verifyOnly, config, null);
+      const verifySession = config.dryRun ? null : createVerifySession(config, options.verifyOnly);
+      let verification: EpicVerificationFlowResult;
+      try {
+        verification = await runEpicVerificationFlow(options.verifyOnly, config, verifySession, { standalone: true });
+      } catch (err) {
+        if (verifySession) {
+          recordSessionError(verifySession, {
+            issueNum: options.verifyOnly,
+            stage: 'verify',
+            message: err instanceof Error ? err.message : String(err),
+          });
+          transitionSessionStatus(verifySession, 'failed', 'failed', {
+            verification: {
+              epicNumber: options.verifyOnly,
+              status: 'failure',
+              verdict: null,
+              closedEpic: false,
+            },
+          });
+        }
+        throw err;
+      }
+      if (verifySession) {
+        const terminalStatus = verification.status === 'failure' ? 'failed' : 'completed';
+        transitionSessionStatus(verifySession, terminalStatus, terminalStatus, {
+          verification: {
+            epicNumber: options.verifyOnly,
+            status: verification.status,
+            verdict: verification.verdict === 'pass' || verification.verdict === 'partial' || verification.verdict === 'fail'
+              ? verification.verdict
+              : null,
+            closedEpic: verification.closedEpic,
+          },
+        });
+      }
       if (verification.failure?.exitCode !== undefined) {
         throw new CommandExitError({
           code: verification.failure.code,

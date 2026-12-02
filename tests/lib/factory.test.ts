@@ -18,18 +18,24 @@ jest.mock('../../src/lib/feedback', () => ({
 jest.mock('../../src/lib/rate-limit', () => ({
   ghExec: jest.fn(() => { throw new Error('real ghExec called'); }),
 }));
+jest.mock('../../src/lib/factory-release', () => ({
+  inspectFactoryRelease: jest.fn(() => { throw new Error('real release inspection called'); }),
+  createFactoryRelease: jest.fn(() => { throw new Error('real release creation called'); }),
+}));
 jest.mock('../../src/lib/preflight', () => ({
   runPreflight: jest.fn(() => { throw new Error('real runPreflight called'); }),
 }));
 
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
-import { DEFAULT_FACTORY_CONFIG, resolveFactoryPaths, type Config, type FactoryConfig, type FactoryPaths } from '../../src/lib/config.js';
+import { join, relative, resolve } from 'node:path';
+import { DEFAULT_DAEMON_CONFIG, DEFAULT_FACTORY_CONFIG, resolveFactoryPaths, type Config, type FactoryConfig, type FactoryPaths } from '../../src/lib/config.js';
+import { acquireDaemonLock, daemonLockPath, runDaemonLoop, type DaemonActions, type DaemonLockPayload } from '../../src/lib/daemon.js';
 import {
   answerEventId,
   applyIssueAnswer,
   createDefaultFactoryActions,
+  readFactoryMemory,
   resolveFactoryRun,
   runFactory,
   type FactoryActions,
@@ -40,6 +46,7 @@ import {
 import { appendIdea, ensureInboxFile, readInbox, updateIdea } from '../../src/lib/factory-inbox.js';
 import { answerQuestion, askQuestion, markQuestion, readQuestions, type FactoryQuestion } from '../../src/lib/factory-questions.js';
 import type { ShipPr } from '../../src/lib/factory-ship.js';
+import { inspectFactoryRelease, createFactoryRelease, type DueRelease } from '../../src/lib/factory-release.js';
 import type { WorkerExit, WorkerHandle } from '../../src/lib/factory-workers.js';
 import { acquireLease, listLeases, readLease } from '../../src/lib/lease.js';
 import type { Issue } from '../../src/lib/github.js';
@@ -148,6 +155,7 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship'>> & { pm?: P
     testCommand: 'true',
     dryRun: false,
     factory: factoryConfig,
+    daemon: { ...DEFAULT_DAEMON_CONFIG, lock: { ...DEFAULT_DAEMON_CONFIG.lock, path: join(root, 'daemon.lock') } },
   } as unknown as Config;
   const paths = resolveFactoryPaths(config);
 
@@ -174,6 +182,9 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship'>> & { pm?: P
       return w.handle;
     }),
     listShippable: jest.fn((): ShipPr[] => []),
+    inspectRelease: jest.fn(() => ({ status: 'skipped', reason: 'not due' })),
+    createRelease: jest.fn(() => ({ status: 'created', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' }, url: 'https://github.com/o/r/pull/99' })),
+    updateBranch: jest.fn(() => ({ updated: true, conflict: false })),
     merge: jest.fn(() => ({ merged: true })),
     applyAnswer: jest.fn(() => ({ applied: true, note: 'commented' })),
     preflight: jest.fn(async () => true),
@@ -208,6 +219,7 @@ function own(h: Harness, ...prs: number[]): void {
   const memory: FactoryMemory = {
     owned: prs.map((n) => ({ pr: n, url: `https://github.com/o/r/pull/${n}`, issue: n * 10 })),
     shipAsked: {},
+    branchUpdates: {},
     mergedIssues: [],
   };
   writeFileSync(h.paths.statePath, JSON.stringify({ memory }));
@@ -240,6 +252,178 @@ describe('resolveFactoryRun', () => {
     expect(r.shipMerge).toBe(true);
     expect(r.baseBranch).toBe('feat/x');
     expect(resolveFactoryRun(h.config, {}).shipMerge).toBe(false);
+  });
+});
+
+describe('runFactory — daemon exclusion', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(process, 'cwd').mockReturnValue(root);
+    jest.mocked(log.warn).mockClear();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  function seedDaemon(h: Harness, patch: Partial<DaemonLockPayload> = {}, raw?: string) {
+    const daemon = { ...DEFAULT_DAEMON_CONFIG, ...h.config.daemon, lock: { ...DEFAULT_DAEMON_CONFIG.lock, ...h.config.daemon?.lock } };
+    // The mocked cwd controls path resolution; fixture writes stay absolute.
+    daemon.lock.path = resolve(root, daemonLockPath(daemon));
+    const lock = acquireDaemonLock(h.config, daemon, { now: new Date(T0), isPidAlive: () => true });
+    const original = raw ?? JSON.stringify({ ...lock.payload, pid: 4242, ...patch });
+    writeFileSync(lock.path, original);
+    return { path: resolve(root, lock.path), original };
+  }
+
+  it.each(['default', 'relative', 'absolute', 'partial config'])('refuses a live daemon with a %s path before work and releases only its own lease', async (pathKind) => {
+    const h = harness();
+    if (pathKind === 'default') delete h.config.daemon;
+    if (pathKind === 'relative') h.config.daemon!.lock.path = relative(process.cwd(), join(root, 'daemon.lock'));
+    if (pathKind === 'partial config') Object.assign(h.config, { daemon: { lock: { path: join(root, 'daemon.lock') } } });
+    const lock = seedDaemon(h);
+    const isPidAlive = jest.fn(() => {
+      // Our lease must be published before checking the competing daemon.
+      expect(readLease(h.paths.stateDir, 'factory')?.pid).toBe(process.pid);
+      return true;
+    });
+    const options = { once: true, isPidAlive };
+
+    await expect(h.run(options)).rejects.toMatchObject({
+      name: 'DaemonLockError', path: lock.path,
+      message: `Cannot start alpha-loop factory: alpha-loop daemon is already running (pid 4242). Lock: ${lock.path}`,
+    });
+
+    expect(isPidAlive).toHaveBeenCalledWith(4242);
+    for (const action of ['prepare', 'preflight', 'pollReady', 'spawnDeveloper', 'spawnPm', 'listShippable'] as const) {
+      expect(h.actions[action]).not.toHaveBeenCalled();
+    }
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+    expect(existsSync(h.paths.inboxPath)).toBe(false);
+    expect(existsSync(h.paths.statePath)).toBe(false);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'dead owner', patch: {}, alive: false },
+    { name: 'expired heartbeat', patch: { updatedAt: new Date(T0 - 25 * 60 * 60 * 1000).toISOString() }, alive: true },
+    { name: 'invalid timestamp', patch: { updatedAt: 'invalid' }, alive: true },
+    { name: 'invalid JSON', patch: {}, alive: true, raw: '{broken' },
+    { name: 'incomplete payload', patch: {}, alive: true, raw: '{}' },
+  ])('reports a $name once across ticks and leaves it untouched', async ({ patch, alive, raw }) => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    const lock = seedDaemon(h, patch, raw);
+
+    const result = await h.run({ maxTicks: 3, isPidAlive: () => alive });
+
+    expect(result.ticks).toBe(3);
+    expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    expect(h.actions.pollReady).toHaveBeenCalledTimes(3);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith(`Ignoring stale daemon lock: ${lock.path}`);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+  });
+
+  it('uses the configured daemon expiration and honors disabled TTL', async () => {
+    const h = harness();
+    h.config.daemon!.lock.staleAfterSeconds = 0;
+    const lock = seedDaemon(h, { updatedAt: new Date(T0 - 25 * 60 * 60 * 1000).toISOString() });
+
+    await expect(h.run({ once: true, isPidAlive: () => true })).rejects.toMatchObject({ path: lock.path });
+
+    h.config.daemon!.lock.staleAfterSeconds = 60;
+    expect((await h.run({ once: true, isPidAlive: () => true })).ticks).toBe(1);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it('respects an existing daemon lock even when lock creation is disabled in config', async () => {
+    const h = harness();
+    h.config.daemon!.lock.enabled = false;
+    const lock = seedDaemon(h);
+
+    await expect(h.run({ once: true, isPidAlive: () => true })).rejects.toMatchObject({ path: lock.path });
+    expect(h.actions.prepare).not.toHaveBeenCalled();
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it('starts silently when the daemon lock is missing', async () => {
+    const h = harness();
+    delete h.config.daemon;
+    const isPidAlive = jest.fn(() => false);
+
+    expect((await h.run({ once: true, isPidAlive })).ticks).toBe(1);
+
+    expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(isPidAlive).not.toHaveBeenCalled();
+    expect(existsSync(daemonLockPath(DEFAULT_DAEMON_CONFIG))).toBe(false);
+  });
+
+  it('keeps dry run read-only and exempt from a live daemon lock', async () => {
+    const h = harness();
+    const lock = seedDaemon(h);
+    const isPidAlive = jest.fn(() => true);
+
+    expect((await h.run({ dryRun: true, isPidAlive })).status).toBe('dry-run');
+
+    expect(h.actions.prepare).not.toHaveBeenCalled();
+    expect(h.actions.preflight).not.toHaveBeenCalled();
+    expect(h.actions.spawnDeveloper).not.toHaveBeenCalled();
+    expect(h.actions.spawnPm).not.toHaveBeenCalled();
+    expect(isPidAlive).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(existsSync(h.paths.stateDir)).toBe(false);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it.each(['daemon', 'factory'])('excludes an overlapping startup when the %s starts first', async (first) => {
+    const h = harness();
+    const daemon = h.config.daemon!;
+    const actions: DaemonActions = {
+      triage: jest.fn().mockResolvedValue(undefined),
+      pollFeedback: jest.fn().mockResolvedValue({ status: 'processed', processed: 0 }),
+      pollIssues: jest.fn().mockReturnValue([]),
+      runIssue: jest.fn(), resumeIssue: jest.fn(),
+      emitEvent: jest.fn().mockResolvedValue({ event: {}, deliveries: [] }),
+    };
+    const daemonOptions = { onceTick: true, now: () => new Date(T0), isPidAlive: () => true, installSignalHandlers: false };
+    const factoryOptions = { once: true, isPidAlive: () => true };
+
+    if (first === 'daemon') {
+      let overlap: Promise<void> | undefined;
+      await runDaemonLoop(h.config, daemon, actions, {
+        ...daemonOptions,
+        now: () => {
+          // Start the factory after the daemon publishes its lock but before
+          // the daemon checks the factory lease or emits its startup event.
+          if (!overlap && existsSync(daemonLockPath(daemon))) {
+            overlap = expect(h.run(factoryOptions)).rejects.toMatchObject({ path: daemonLockPath(daemon) });
+          }
+          return new Date(T0);
+        },
+      });
+      expect(overlap).toBeDefined();
+      await overlap;
+      expect(actions.triage).toHaveBeenCalledTimes(1);
+      expect(h.actions.prepare).not.toHaveBeenCalled();
+    } else {
+      h.actions.prepare.mockImplementation(async () => {
+        const lease = readLease(h.paths.stateDir, 'factory');
+        await expect(runDaemonLoop(h.config, daemon, actions, daemonOptions)).rejects.toMatchObject({
+          path: join(h.paths.stateDir, 'factory.lock'),
+        });
+        expect(readLease(h.paths.stateDir, 'factory')).toEqual(lease);
+      });
+      expect((await h.run(factoryOptions)).ticks).toBe(1);
+      expect(actions.emitEvent).not.toHaveBeenCalled();
+      expect(actions.triage).not.toHaveBeenCalled();
+      expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    }
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(existsSync(daemonLockPath(daemon))).toBe(false);
   });
 });
 
@@ -756,6 +940,413 @@ describe('runFactory — ship pass', () => {
   });
 });
 
+describe('runFactory — branch updates', () => {
+  const behind = (n = 1, over: Partial<ShipPr> = {}) => shipPr(n, { mergeStateStatus: 'BEHIND', headRefOid: 'old-head', ...over });
+
+  it('updates an owned PR, records the outcome, and persists its CI wait without merging', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { mergeMethod: 'rebase' } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    h.actions.updateBranch.mockImplementation(() => {
+      // Even a crash during the mutation must preserve the throttle and stale-head guard.
+      expect(readFactoryMemory(h.paths.statePath).branchUpdates['1']).toEqual({
+        attemptedAt: new Date(T0).toISOString(), previousHead: 'old-head',
+      });
+      return { updated: true, conflict: false };
+    });
+
+    const summary = await h.run({ once: true, shipMerge: true });
+
+    expect(h.actions.updateBranch).toHaveBeenCalledWith(behind());
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(summary.counts.merged).toBe(0);
+    expect(h.state().ship.decisions).toEqual([{ pr: 1, action: 'update-branch', reason: expect.any(String) }]);
+    expect(h.state().memory?.owned).toHaveLength(1);
+    expect(h.state().memory?.branchUpdates['1'].previousHead).toBe('old-head');
+    const events = readFileSync(h.paths.eventsPath, 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'ship.branch-updated', pr: 1, updated: true, conflict: false }));
+  });
+
+  it.each([true, false])('untilIdle waits for a changed head and fresh successful CI (requireChecks=%s)', async (requireChecks) => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, requireChecks } });
+    own(h, 1);
+    const fresh = shipPr(1, { headRefOid: 'new-head', createdAt: new Date(T0 - 120 * 60_000).toISOString() });
+    h.actions.listShippable
+      .mockReturnValueOnce([behind()])
+      .mockReturnValueOnce([shipPr(1, { headRefOid: 'old-head' })])
+      .mockReturnValueOnce([shipPr(1)]) // No head means no evidence of an update.
+      .mockReturnValueOnce([{ ...fresh, checks: 'none' }])
+      .mockReturnValueOnce([{ ...fresh, checks: 'pending' }])
+      .mockReturnValue([fresh]);
+    h.onTick(() => { expect(h.actions.merge).not.toHaveBeenCalled(); });
+
+    const summary = await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(summary.status).toBe('idle');
+    expect(summary.ticks).toBe(6);
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).toHaveBeenCalledWith(fresh, false);
+    expect(h.state().memory?.owned).toEqual([]);
+    expect(h.state().memory?.branchUpdates).toEqual({});
+  });
+
+  it('accepts CI that already passed on the new head without observing pending checks', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, adminMerge: true } });
+    own(h, 1);
+    const review = { reviewDecision: 'REVIEW_REQUIRED', requiredChecksMissing: [] };
+    const fresh = shipPr(1, { ...review, mergeStateStatus: 'BLOCKED', headRefOid: 'new-head' });
+    h.actions.listShippable.mockReturnValueOnce([behind(1, review)]).mockReturnValue([fresh]);
+
+    const summary = await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(summary.ticks).toBe(2);
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).toHaveBeenCalledWith(fresh, true);
+  });
+
+  it.each<[Partial<ShipPr>, string]>([
+    [{ checks: 'failure', failingChecks: ['ci'] }, 'checks-failing'],
+    [{ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }, 'conflict'],
+    [{ reviewDecision: 'CHANGES_REQUESTED' }, 'review-required'],
+  ])('still asks about blockers after updating: %j', async (blocker, key) => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()]).mockReturnValue([shipPr(1, { headRefOid: 'new-head', ...blocker })]);
+    await h.run({ untilIdle: true, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.questions()).toHaveLength(1);
+    expect(h.questions()[0].key).toBe(`ship:1:${key}`);
+  });
+
+  it('caps waiting on a stale CLEAN snapshot without merging old checks or repeating updates', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()]).mockReturnValue([shipPr(1, { headRefOid: 'old-head' })]);
+
+    const summary = await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(summary.status).toBe('idle');
+    expect(h.clock() - T0).toBe(30 * 60_000);
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).not.toHaveBeenCalled();
+  });
+
+  it('retries a persisted update intent after the interval when a crash left the head unchanged and BEHIND', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    const memory = readFactoryMemory(h.paths.statePath);
+    memory.branchUpdates['1'] = { attemptedAt: new Date(T0).toISOString(), previousHead: 'old-head' };
+    writeFileSync(h.paths.statePath, JSON.stringify({ memory }));
+    h.actions.listShippable.mockImplementation(() => [h.actions.updateBranch.mock.calls.length
+      ? shipPr(1, { headRefOid: 'new-head' }) : behind()]);
+    const attempts: number[] = [];
+    h.actions.updateBranch.mockImplementation(() => {
+      attempts.push(h.clock() - T0);
+      return { updated: true, conflict: false };
+    });
+
+    await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(attempts).toEqual([90_000]);
+    expect(h.actions.merge).toHaveBeenCalledWith(expect.objectContaining({ headRefOid: 'new-head' }), false);
+  });
+
+  it('re-evaluates a successful no-op on the next pass without waiting for a nonexistent head change', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()]).mockReturnValue([shipPr(1, { headRefOid: 'old-head' })]);
+    h.actions.updateBranch.mockReturnValue({ updated: false, conflict: false });
+
+    const summary = await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(summary.ticks).toBe(2);
+    expect(h.actions.merge).toHaveBeenCalledTimes(1);
+    expect(h.questions()).toEqual([]);
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'ship.branch-update-skipped', pr: 1 }));
+  });
+
+  it.each(['no-op', 'failure', 'throw'])('keeps the fresh-CI gate across a %s retry and restart', async (outcome) => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, requireChecks: false } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    h.actions.updateBranch.mockReturnValueOnce({ updated: true, conflict: false }).mockImplementation(() => {
+      if (outcome === 'throw') throw new Error('connection reset');
+      return { updated: false, conflict: false, ...(outcome === 'failure' ? { error: 'HTTP 502' } : {}) };
+    });
+    await h.run({ maxTicks: 2, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(2);
+
+    // A retry against a stale BEHIND snapshot must not authorize the new head
+    // before its checks appear, even when checks are optional for ordinary PRs.
+    const fresh = shipPr(1, { headRefOid: 'new-head' });
+    h.actions.listShippable.mockReturnValueOnce([{ ...fresh, checks: 'none' }]).mockReturnValue([fresh]);
+    h.onTick(() => { expect(h.actions.merge).not.toHaveBeenCalled(); });
+    await h.run({ untilIdle: true, shipMerge: true });
+    expect(h.actions.merge).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).toHaveBeenCalledWith(fresh, false);
+  });
+
+  it('requires fresh CI when the first update may have succeeded before its response was lost', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, requireChecks: false } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()])
+      .mockReturnValue([shipPr(1, { headRefOid: 'new-head', checks: 'none' })]);
+    h.actions.updateBranch.mockReturnValue({ updated: false, conflict: false, error: 'connection reset after request' });
+    await h.run({ maxTicks: 2, shipMerge: true });
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.state().ship.decisions[0].action).toBe('wait');
+  });
+
+  it('gives required checks on an updated old PR time to appear before asking', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, adminMerge: true } });
+    own(h, 1);
+    const review = { reviewDecision: 'REVIEW_REQUIRED', requiredChecksMissing: [], createdAt: new Date(T0 - 120 * 60_000).toISOString() };
+    const fresh = shipPr(1, { ...review, headRefOid: 'new-head', mergeStateStatus: 'BLOCKED' });
+    h.actions.listShippable.mockReturnValueOnce([behind(1, review)])
+      .mockReturnValueOnce([{ ...fresh, requiredChecksMissing: ['e2e'] }]).mockReturnValue([fresh]);
+    await h.run({ untilIdle: true, shipMerge: true });
+    expect(h.questions()).toEqual([]);
+    expect(h.actions.merge).toHaveBeenCalledWith(fresh, true);
+  });
+
+  it.each([true, false])('asks when post-update CI never appears, including after restart (requireChecks=%s)', async (requireChecks) => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, checksTimeoutMinutes: 1, requireChecks } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()])
+      .mockReturnValue([shipPr(1, { headRefOid: 'new-head', checks: 'none' })]);
+    await h.run({ once: true, shipMerge: true });
+    await h.run({ maxTicks: 4, shipMerge: true });
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.questions()).toHaveLength(1);
+    expect(h.questions()[0].key).toBe('ship:1:no-checks');
+  });
+
+  it('does not update a branch when its restart guard cannot be persisted', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    h.actions.listShippable.mockImplementationOnce(() => {
+      // Replacing the state file with a directory makes atomic rename fail.
+      rmSync(h.paths.statePath);
+      mkdirSync(h.paths.statePath);
+      return [behind()];
+    }).mockReturnValue([behind()]);
+    h.onTick(() => {
+      expect(h.actions.updateBranch).not.toHaveBeenCalled();
+      rmSync(h.paths.statePath, { recursive: true });
+    });
+    await h.run({ maxTicks: 2, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.state().memory?.branchUpdates['1'].previousHead).toBe('old-head');
+  });
+
+  it.each(['failure', 'throw'])('untilIdle retries a transient %s and waits for fresh CI', async (outcome) => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    const attempts: number[] = [];
+    h.actions.listShippable.mockImplementation(() => [attempts.length < 2 ? behind() : shipPr(1, { headRefOid: 'new-head' })]);
+    h.actions.updateBranch.mockImplementation(() => {
+      attempts.push(h.clock() - T0);
+      if (attempts.length === 1) {
+        if (outcome === 'throw') throw new Error('HTTP 502');
+        return { updated: false, conflict: false, error: 'HTTP 502' };
+      }
+      return { updated: true, conflict: false };
+    });
+
+    await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(attempts).toEqual([0, 90_000]);
+    expect(h.actions.merge).toHaveBeenCalledWith(expect.objectContaining({ headRefOid: 'new-head' }), false);
+    expect(h.questions()).toEqual([]);
+  });
+
+  it('untilIdle waits out a failed-attempt throttle restored after restart', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    const memory = readFactoryMemory(h.paths.statePath);
+    memory.branchUpdates['1'] = { attemptedAt: new Date(T0).toISOString() };
+    writeFileSync(h.paths.statePath, JSON.stringify({ memory }));
+    const attempts: number[] = [];
+    h.actions.listShippable.mockImplementation(() => [attempts.length ? shipPr(1, { headRefOid: 'new-head' }) : behind()]);
+    h.actions.updateBranch.mockImplementation(() => {
+      attempts.push(h.clock() - T0);
+      return { updated: true, conflict: false };
+    });
+
+    await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(attempts).toEqual([90_000]);
+    expect(h.actions.merge).toHaveBeenCalledTimes(1);
+  });
+
+  it('untilIdle stops for an update conflict that requires human input', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    h.actions.updateBranch.mockReturnValue({ updated: false, conflict: true, error: 'merge conflict' });
+
+    const first = await h.run({ untilIdle: true, shipMerge: true });
+    const restarted = await h.run({ untilIdle: true, shipMerge: true });
+
+    expect(first.ticks).toBe(1);
+    expect(restarted.ticks).toBe(1);
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.questions()).toHaveLength(1);
+  });
+
+  it.each(['failure', 'throw'])('throttles each PR across developer-triggered passes, including %s attempts', async (outcome) => {
+    const h = harness({ developers: 3, pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    h.actions.pollReady.mockReturnValueOnce([issue(20), issue(101), issue(102)]).mockReturnValue([]);
+    h.actions.listShippable.mockReturnValue([behind(), behind(2, { headRefName: 'session/issue-20-x' })]);
+    const attempts: Array<[number, number]> = [];
+    h.actions.updateBranch.mockImplementation((pr: ShipPr) => {
+      attempts.push([pr.number, h.clock() - T0]);
+      if (outcome === 'throw') throw new Error('network unavailable');
+      return { updated: false, conflict: false, error: 'network unavailable' };
+    });
+    h.onTick((n) => {
+      const finished = n === 1 ? 101 : n === 2 ? 20 : 102;
+      h.devs.find((w) => w.handle.issue === finished)!.finish(successResult(finished, `https://github.com/o/r/pull/${finished === 20 ? 2 : finished}`));
+    });
+
+    await h.run({ maxTicks: 4, shipMerge: true });
+
+    expect(attempts).toEqual([[1, 0], [2, 60_000], [1, 90_000]]);
+    expect(h.actions.listShippable).toHaveBeenCalledTimes(4);
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.questions()).toEqual([]);
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('network unavailable'));
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'ship.branch-update-failed', pr: 1, updated: false, conflict: false, error: 'network unavailable' }));
+  });
+
+  it('remembers failed attempts across restarts and retries at the interval boundary', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 90 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    h.actions.updateBranch.mockReturnValue({ updated: false, conflict: false, error: 'HTTP 502' });
+    await h.run({ once: true, shipMerge: true });
+    expect(h.state().memory?.branchUpdates['1']).toEqual({ attemptedAt: new Date(T0).toISOString(), previousHead: 'old-head' });
+
+    await h.run({ maxTicks: 3, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1); // 60 seconds since the first attempt.
+    await h.run({ once: true, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    await h.run({ maxTicks: 2, shipMerge: true });
+    await h.run({ once: true, shipMerge: true });
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(2); // Exactly 90 seconds.
+  });
+
+  it('retains the pre-update head across restarts until new CI succeeds', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30, requireChecks: false } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    await h.run({ once: true, shipMerge: true });
+    h.actions.listShippable.mockReturnValue([shipPr(1, { headRefOid: 'old-head' })]);
+    const dry = await h.run({ dryRun: true, shipMerge: true });
+    expect(dry.dryRun?.ship[0]).toMatchObject({ action: 'wait', reason: expect.stringContaining('new head') });
+    h.actions.listShippable
+      .mockReturnValueOnce([shipPr(1, { headRefOid: 'old-head' })])
+      .mockReturnValueOnce([shipPr(1, { headRefOid: 'new-head', checks: 'none' })])
+      .mockReturnValue([shipPr(1, { headRefOid: 'new-head' })]);
+    h.onTick(() => { expect(h.actions.merge).not.toHaveBeenCalled(); });
+    const summary = await h.run({ untilIdle: true, shipMerge: true });
+    expect(summary.ticks).toBe(3);
+    expect(h.actions.updateBranch).toHaveBeenCalledTimes(1);
+    expect(h.actions.merge).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks the existing conflict question for the owning issue and deduplicates it by PR state', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    let head = 'old-head';
+    h.actions.listShippable.mockImplementation(() => [behind(1, { headRefOid: head, closingIssues: [999] })]);
+    h.actions.updateBranch.mockReturnValue({ updated: false, conflict: true, error: 'merge conflict' });
+    h.onTick((n) => {
+      if (n === 1) markQuestion(h.paths.questionsPath, h.questions()[0].id, 'dismissed');
+      if (n === 3) head = 'changed-head';
+    });
+    await h.run({ maxTicks: 4, shipMerge: true });
+    expect(h.questions()).toHaveLength(2);
+    expect(h.questions().map((q) => q.status).sort()).toEqual(['dismissed', 'open']);
+    for (const q of h.questions()) expect(q).toMatchObject({ key: 'ship:1:conflict', pr: 1, issue: 10, role: 'shipper' });
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'ship.branch-update-failed', pr: 1, conflict: true }));
+    expect(h.actions.merge).not.toHaveBeenCalled();
+  });
+
+  it.each(['report-only', 'disabled', 'dry-run'])('does not update when %s', async (mode) => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([behind()]);
+    const before = readFileSync(h.paths.statePath, 'utf-8');
+    const summary = await h.run({ once: true, shipMerge: mode !== 'report-only', ship: mode !== 'disabled', dryRun: mode === 'dry-run' });
+    expect(h.actions.updateBranch).not.toHaveBeenCalled();
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    if (mode === 'dry-run') {
+      expect(summary.dryRun?.ship[0].action).toBe('update-branch');
+      expect(readFileSync(h.paths.statePath, 'utf-8')).toBe(before);
+      expect(existsSync(h.paths.eventsPath)).toBe(false);
+    }
+    if (mode === 'report-only') expect(h.state().ship.decisions[0]).toMatchObject({ action: 'skip', reason: expect.stringContaining('ship.merge disabled') });
+  });
+
+  it('skips foreign PRs and PRs whose developer is still working', async () => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 1);
+    h.actions.pollReady.mockReturnValueOnce([issue(1)]).mockReturnValue([]);
+    h.actions.listShippable.mockReturnValue([behind(), behind(2)]);
+    const stop = new AbortController();
+    h.onTick(() => {
+      h.devs[0].finish(successResult(1));
+      stop.abort();
+    });
+    await h.run({ signal: stop.signal, shipMerge: true });
+    expect(h.actions.updateBranch).not.toHaveBeenCalled();
+    expect(h.state().ship.decisions.map((d) => d.action)).toEqual(['skip', 'skip']);
+  });
+
+  it.each(['stop', 'lease-loss'])('checks %s after listing PRs and before updating them', async (cause) => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 1);
+    const stop = new AbortController();
+    h.actions.listShippable.mockImplementation(() => {
+      if (cause === 'stop') stop.abort();
+      else rmSync(join(h.paths.stateDir, 'factory.lock'), { force: true });
+      return [behind()];
+    });
+    await h.run({ once: true, signal: stop.signal, shipMerge: true });
+    expect(h.actions.updateBranch).not.toHaveBeenCalled();
+    expect(h.state().memory?.branchUpdates).toEqual({});
+  });
+
+  it('forgets update bookkeeping when a PR leaves ownership', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { intervalSeconds: 30 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValueOnce([behind()]).mockReturnValue([]);
+    await h.run({ untilIdle: true, shipMerge: true });
+    expect(h.state().memory?.owned).toEqual([]);
+    expect(h.state().memory?.branchUpdates).toEqual({});
+  });
+
+  it('reads old state without branch updates and discards malformed update records', () => {
+    const h = harness();
+    mkdirSync(h.paths.stateDir, { recursive: true });
+    writeFileSync(h.paths.statePath, JSON.stringify({ memory: { owned: [], shipAsked: {}, mergedIssues: [] } }));
+    expect(readFactoryMemory(h.paths.statePath).branchUpdates).toEqual({});
+    writeFileSync(h.paths.statePath, JSON.stringify({ memory: { branchUpdates: {
+      1: { attemptedAt: new Date(T0).toISOString(), previousHead: 'old-head' },
+      2: { attemptedAt: 'bad-date' },
+      3: null,
+      4: { attemptedAt: new Date(T0).toISOString(), previousHead: 123 },
+    } } }));
+    expect(readFactoryMemory(h.paths.statePath).branchUpdates).toEqual({
+      1: { attemptedAt: new Date(T0).toISOString(), previousHead: 'old-head' },
+    });
+  });
+});
+
 describe('runFactory — termination', () => {
   it('untilIdle exits on the first tick when there is nothing to do', async () => {
     const h = harness();
@@ -962,7 +1553,7 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
 
   it('records the answer through feedback ingest and relabels the issue ready', () => {
     mockIngest.mockReturnValue({ status: 'processed' });
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockIngest).toHaveBeenCalledWith(expect.objectContaining({
@@ -979,11 +1570,24 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
   it('falls back to a marked issue comment when ingest throws', () => {
     mockIngest.mockImplementation(() => { throw new Error('no session'); });
     mockComment.mockReturnValue(true);
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockComment).toHaveBeenCalledWith('o/r', 5, expect.stringContaining(`<!-- factory:answer=${q.id} -->`));
     expect(mockComment.mock.calls[0][2]).toContain('Use v2');
+  });
+
+  it('does not comment twice when ingest posted the answer but could not relabel', () => {
+    mockIngest.mockImplementation(() => { throw Object.assign(new Error('labels'), { commentPosted: true }); });
+    mockLabel.mockReturnValue(true);
+    expect(applyIssueAnswer(config, q)).toEqual({ applied: true, note: 'answer commented on #5; relabeled ready' });
+    expect(mockComment).not.toHaveBeenCalled();
+  });
+
+  it('says so when the issue could not be relabeled ready', () => {
+    mockIngest.mockReturnValue({ status: 'processed' });
+    mockLabel.mockReturnValue(false);
+    expect(applyIssueAnswer(config, q).note).toContain('could not relabel ready');
   });
 
   it('reports not applied when the fallback comment fails', () => {
@@ -1438,11 +2042,102 @@ describe('runFactory — lifecycle delivery', () => {
 });
 
 describe('default actions', () => {
+  it.each([false, true])('wires release options and enforces the dry-run boundary (%s)', dryRun => {
+    const h = harness({ ship: { releaseEvery: 5 } });
+    const actions = createDefaultFactoryActions(h.config, { paths: h.paths, baseBranch: 'feat/custom-base', shipMerge: false, dryRun });
+    const due: DueRelease = { status: 'due', baseSha: 'abc', commits: ['feat: x'], lastTag: 'v1.0.0', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' } };
+    const inspect = jest.mocked(inspectFactoryRelease);
+    const create = jest.mocked(createFactoryRelease);
+    inspect.mockReset().mockReturnValue(due);
+    create.mockReset().mockReturnValue({ status: 'created', plan: due.plan, url: 'url' });
+    expect(actions.inspectRelease()).toBe(due);
+    const expected = { projectDir: process.cwd(), repo: 'o/r', baseBranch: 'feat/custom-base', releaseEvery: 5 };
+    expect(inspect).toHaveBeenCalledWith(expected, dryRun);
+    if (dryRun) {
+      expect(() => actions.createRelease(due)).toThrow('dry run');
+      expect(create).not.toHaveBeenCalled();
+    } else {
+      actions.createRelease(due);
+      expect(create).toHaveBeenCalledWith(expected, due);
+    }
+  });
+
+  it('wires branch updating through the gh helper using the default merge strategy', () => {
+    const mockGh = ghExec as jest.Mock;
+    mockGh.mockReturnValueOnce({ exitCode: 0, stdout: '', stderr: '' });
+    const config = { repo: 'o/r', factory: { ...DEFAULT_FACTORY_CONFIG, ship: { ...DEFAULT_FACTORY_CONFIG.ship, mergeMethod: 'rebase' } } } as unknown as Config;
+    const actions = createDefaultFactoryActions(config, { paths: resolveFactoryPaths(config), baseBranch: 'master', shipMerge: true, dryRun: false });
+    expect(actions.updateBranch(shipPr(1))).toEqual({ updated: true, conflict: false });
+    expect(mockGh).toHaveBeenLastCalledWith("gh pr update-branch 1 --repo 'o/r'", undefined, true);
+  });
+
   it('treats a MERGED dependency (a PR number) as closed', () => {
     const mockGh = ghExec as jest.Mock;
     mockGh.mockReturnValueOnce({ exitCode: 0, stdout: '{"state":"MERGED"}', stderr: '' });
     const config = { repo: 'o/r', labelReady: 'ready', factory: DEFAULT_FACTORY_CONFIG } as unknown as Config;
     const actions = createDefaultFactoryActions(config, { paths: resolveFactoryPaths(config), baseBranch: 'master', shipMerge: false, dryRun: false });
     expect(actions.isIssueClosed(399)).toBe(true);
+  });
+});
+
+
+describe('factory release cadence', () => {
+  const due = { status: 'due', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' }, baseSha: 'abc', lastTag: 'v1.0.0', commits: ['feat: x'] };
+
+  it('opens releases on due ship passes without session PRs, independently of merge', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1, intervalSeconds: 60, merge: false } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    await h.run({ maxTicks: 3 });
+    expect(h.actions.inspectRelease).toHaveBeenCalledTimes(2);
+    expect(h.actions.createRelease).toHaveBeenCalledWith(due);
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.state().memory?.owned).toEqual([]);
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.created', url: 'https://github.com/o/r/pull/99' }));
+  });
+
+  it.each(['default', 'disabled', 'flag'])('does not inspect or create releases when %s', async mode => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: mode === 'default' ? 0 : 1, enabled: mode !== 'disabled' } });
+    await h.run({ once: true, ...(mode === 'flag' ? { ship: false } : {}) });
+    expect(h.actions.inspectRelease).not.toHaveBeenCalled();
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+  });
+
+  it('inspects after session merges, preserving the existing ownership gate', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([shipPr(1), shipPr(99, { headRefName: 'chore/release-v1.1.0' })]);
+    h.actions.inspectRelease.mockImplementation(() => {
+      expect(h.actions.merge).toHaveBeenCalledTimes(1);
+      return due;
+    });
+    await h.run({ once: true, shipMerge: true });
+    expect(h.actions.createRelease).toHaveBeenCalledWith(due);
+    expect(h.state().ship.decisions.find(d => d.pr === 99)?.action).toBe('skip');
+  });
+
+  it('reports the dry-run proposal and never calls creation', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    const summary = await h.run({ dryRun: true });
+    expect(summary.dryRun?.release).toEqual(due);
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+    expect(existsSync(h.paths.stateDir)).toBe(false);
+  });
+
+  it.each(['inspectRelease', 'createRelease'] as const)('records %s failures and retries on the next ship pass', async action => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1, intervalSeconds: 30 } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    h.actions[action].mockImplementationOnce(() => { throw new Error('network unavailable'); });
+    await h.run({ untilIdle: true });
+    expect(h.actions.inspectRelease).toHaveBeenCalledTimes(2);
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.error', error: 'network unavailable' }));
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.created' }));
+  });
+
+  it('records duplicate or cadence skips without creating a PR', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    await h.run({ once: true });
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.skipped', reason: 'not due' }));
   });
 });
