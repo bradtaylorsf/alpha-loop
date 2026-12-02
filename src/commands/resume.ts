@@ -58,6 +58,7 @@ import {
   type FeedbackClassification,
 } from '../lib/session-state.js';
 import { emitLifecycleEvent } from '../lib/events.js';
+import { conventionalTitle } from '../lib/conventional-commits.js';
 
 export type ResumeOptions = {
   issue?: string;
@@ -309,18 +310,24 @@ function prExists(repo: string, branch: string): boolean {
 }
 
 /**
- * Fetch the issue title from GitHub.
+ * Fetch the issue title and labels from GitHub for release-safe PR naming.
  */
-function getIssueTitle(repo: string, issueNum: number): string {
+function getIssueMetadata(repo: string, issueNum: number): { title: string; labels: string[] } {
   const result = ghExec(
-    `gh issue view ${issueNum} --repo ${shellQuote(repo)} --json title`,
+    `gh issue view ${issueNum} --repo ${shellQuote(repo)} --json title,labels`,
   );
-  if (result.exitCode !== 0) return `Issue #${issueNum}`;
+  if (result.exitCode !== 0) return { title: `Issue #${issueNum}`, labels: [] };
   try {
-    const data = JSON.parse(result.stdout) as { title: string };
-    return data.title;
+    const data = JSON.parse(result.stdout) as {
+      title: string;
+      labels?: Array<string | { name?: string }>;
+    };
+    const labels = (data.labels ?? [])
+      .map((label) => typeof label === 'string' ? label : label.name)
+      .filter((label): label is string => typeof label === 'string');
+    return { title: data.title, labels };
   } catch {
-    return `Issue #${issueNum}`;
+    return { title: `Issue #${issueNum}`, labels: [] };
   }
 }
 
@@ -372,7 +379,8 @@ async function resumeBranch(
   const repo = config.repo;
   const baseBranch = config.baseBranch;
 
-  const title = getIssueTitle(repo, issueNum);
+  const issue = getIssueMetadata(repo, issueNum);
+  const { title } = issue;
   log.step(`Resuming issue #${issueNum}: ${title}`);
 
   const branchWorktree = checkoutBranchForResume(branch);
@@ -460,7 +468,7 @@ This PR was recovered by \`alpha-loop resume\`. Resume creates the PR and runs b
       repo,
       base: baseBranch,
       head: branch,
-      title: `feat: ${title} (closes #${issueNum})`,
+      title: conventionalTitle(issue, `(closes #${issueNum})`),
       body: prBody,
       cwd: branchWorktree,
     });
@@ -472,11 +480,15 @@ This PR was recovered by \`alpha-loop resume\`. Resume creates the PR and runs b
   log.success(`PR created: ${prUrl}`);
 
   // Update issue labels: add in-review, remove in-progress
-  labelIssue(repo, issueNum, 'in-review', 'in-progress');
+  if (!labelIssue(repo, issueNum, 'in-review', 'in-progress')) {
+    log.warn(`PR created, but issue #${issueNum} could not be moved to in-review`);
+  }
 
   // Recovered PRs still need review and verification; do not mark them Done.
   if (config.project && config.project > 0) {
-    updateProjectStatus(repo, config.project, config.repoOwner, issueNum, 'In Review');
+    if (!updateProjectStatus(repo, config.project, config.repoOwner, issueNum, 'In Review')) {
+      log.warn(`PR created, but issue #${issueNum} project status could not be moved to In Review`);
+    }
   }
 
   // Comment on the issue with the PR link
@@ -861,10 +873,12 @@ function buildResumeFeedbackContext(
   };
 }
 
-function markResumeLabels(config: ReturnType<typeof loadConfig>, issueNum: number): void {
+function markResumeLabels(config: ReturnType<typeof loadConfig>, issueNum: number): boolean {
+  let updated = true;
   for (const change of githubLabelChangesForStatus('resuming', config.labelReady)) {
-    labelIssue(config.repo, issueNum, change.add, change.remove);
+    if (!labelIssue(config.repo, issueNum, change.add, change.remove)) updated = false;
   }
+  return updated;
 }
 
 function transitionManifestToResuming(ref: ResumableSessionRef, context: ResumeFeedbackContext): void {
@@ -1041,7 +1055,9 @@ export async function resumePausedIssueFromManifest(
       },
     });
     if (!config.dryRun) {
-      markResumeLabels(config, issueNum);
+      if (!markResumeLabels(config, issueNum)) {
+        log.error(`Could not update resume labels for issue #${issueNum}`);
+      }
     }
 
     const result = await processIssue(
@@ -1051,6 +1067,7 @@ export async function resumePausedIssueFromManifest(
       config,
       session,
       {
+        issueLabels: issue.labels,
         resumeContext: context.contextText,
         resumeStage: context.resumeStage,
         existingPrUrl: context.existingPrUrl,

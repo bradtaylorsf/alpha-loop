@@ -126,10 +126,10 @@ jest.mock('../../src/lib/github', () => ({
   listRoadmapEpics: jest.fn(() => []),
   listMilestones: jest.fn(() => []),
   createMilestone: jest.fn(() => 0),
-  setIssueMilestone: jest.fn(),
-  addIssueToProject: jest.fn(),
+  setIssueMilestone: jest.fn(() => true),
+  addIssueToProject: jest.fn(() => true),
   createIssue: jest.fn(() => 0),
-  closeIssue: jest.fn(),
+  closeIssue: jest.fn(() => true),
   updateIssue: jest.fn(),
   commentIssue: jest.fn(),
   getIssueBody: jest.fn(() => ''),
@@ -141,8 +141,14 @@ jest.mock('../../src/lib/github', () => ({
   getEpicSubIssues: jest.fn(() => []),
   getIssueWithComments: jest.fn(),
   getMergedPRForIssue: jest.fn(() => null),
-  updateEpicChecklist: jest.fn(),
-  labelIssue: jest.fn(),
+  getMergedPRMetadata: jest.fn(() => ({
+    url: 'https://github.com/owner/repo/pull/301',
+    mergeCommitSha: 'a4670c1f3ac86c916a0f4f5d4dc6f7150d15b5c3',
+    mergedAt: '2026-08-14T11:00:00.000Z',
+  })),
+  resolveCommitSha: jest.fn(() => '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2'),
+  updateEpicChecklist: jest.fn(() => true),
+  labelIssue: jest.fn(() => true),
 }));
 
 jest.mock('../../src/lib/pipeline', () => ({
@@ -160,10 +166,20 @@ jest.mock('../../src/lib/session', () => ({
     logsDir: '/tmp/session/logs',
     results: [],
   })),
+  createVerifySession: jest.fn(() => ({
+    name: 'verify-195-1786797296000',
+    branch: 'master',
+    resultsDir: '/tmp/verify-195-1786797296000',
+    logsDir: '/tmp/verify-195-1786797296000/logs',
+    results: [],
+    epic: 195,
+  })),
   finalizeSession: jest.fn(),
   recordSessionCleanup: jest.fn(),
   transitionSessionStatus: jest.fn(),
   updateSessionManifest: jest.fn(),
+  recordEpicVerificationAudit: jest.fn(() => ({})),
+  writeEpicVerificationAuditArtifact: jest.fn(() => '/tmp/session/epic-verification.json'),
 }));
 
 jest.mock('../../src/lib/worktree', () => ({
@@ -200,6 +216,7 @@ jest.mock('../../src/lib/eval', () => ({
 }));
 
 jest.mock('../../src/lib/traces', () => ({
+  runDir: jest.fn((name: string) => `/tmp/traces/${name.replace(/\//g, '-')}`),
   writeTraceToSubdir: jest.fn(),
 }));
 
@@ -213,7 +230,28 @@ jest.mock('../../src/lib/verify-epic', () => ({
   verifyEpic: jest.fn().mockResolvedValue({
     verdict: 'pass',
     comment: 'Epic verified',
-    parsed: { verdict: 'pass', summary: 'Epic verified', findings: [] },
+    parsed: {
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      verdict: 'pass',
+      summary: 'Epic verified',
+      findings: [],
+    },
+    verificationTarget: {
+      ref: 'master',
+      sha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+    },
+    audit: {
+      epicNumber: 195,
+      pinnedRef: 'master',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    },
   }),
 }));
 
@@ -281,10 +319,32 @@ Ship the settings workflow as one coordinated epic.
 function clearPhaseMocks(): void {
   jest.clearAllMocks();
   mockExec.mockReturnValue({ stdout: '/usr/bin/tool', stderr: '', exitCode: 0 });
+  mockCloseIssue.mockReturnValue(true);
   mockVerifyEpic.mockResolvedValue({
     verdict: 'pass',
     comment: 'Epic verified',
-    parsed: { verdict: 'pass', summary: 'Epic verified', findings: [] },
+    parsed: {
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      verdict: 'pass',
+      summary: 'Epic verified',
+      findings: [],
+    },
+    verificationTarget: {
+      ref: 'master',
+      sha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+    },
+    audit: {
+      epicNumber: 195,
+      pinnedRef: 'master',
+      pinnedSha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      inspectedRef: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+      resolvedAt: '2026-08-14T12:00:00.000Z',
+      mergedPRs: [],
+      verdict: 'pass',
+      verifiedAt: '2026-08-14T12:01:00.000Z',
+      agent: { resume: false, memoryMode: 'fresh' },
+    },
   });
 }
 
@@ -452,10 +512,18 @@ describe('epic-first planning workflow', () => {
       expect.objectContaining({
         epic: expect.objectContaining({ number: 195 }),
         subIssues: [expect.objectContaining({ number: 201 })],
-        mergedPRUrls: ['https://github.com/owner/repo/pull/301'],
+        mergedPRs: [expect.objectContaining({
+          url: 'https://github.com/owner/repo/pull/301',
+          mergeCommitSha: 'a4670c1f3ac86c916a0f4f5d4dc6f7150d15b5c3',
+        })],
+        verificationTarget: expect.objectContaining({
+          ref: 'session/epic-first',
+          sha: '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2',
+        }),
       }),
       expect.any(Object),
       '/tmp/session/logs',
+      { telemetryDir: '/tmp/traces/session-epic-first' },
     );
     expect(mockCommentIssue).toHaveBeenCalledWith('owner/repo', 195, 'Epic verified');
     expect(mockCloseIssue).toHaveBeenCalledWith('owner/repo', 195, 'completed');
@@ -483,7 +551,8 @@ describe('epic-first planning workflow', () => {
         subIssues: [expect.objectContaining({ number: 201 })],
       }),
       expect.any(Object),
-      expect.stringContaining('.alpha-loop'),
+      '/tmp/verify-195-1786797296000/logs',
+      { telemetryDir: '/tmp/traces/verify-195-1786797296000' },
     );
     expect(mockCommentIssue).toHaveBeenCalledWith('owner/repo', 195, 'Epic verified');
     expect(mockCloseIssue).toHaveBeenCalledWith('owner/repo', 195, 'completed');
