@@ -126,10 +126,10 @@ jest.mock('../../src/lib/github', () => ({
   listRoadmapEpics: jest.fn(() => []),
   listMilestones: jest.fn(() => []),
   createMilestone: jest.fn(() => 0),
-  setIssueMilestone: jest.fn(),
-  addIssueToProject: jest.fn(),
+  setIssueMilestone: jest.fn(() => true),
+  addIssueToProject: jest.fn(() => true),
   createIssue: jest.fn(() => 0),
-  closeIssue: jest.fn(),
+  closeIssue: jest.fn(() => true),
   updateIssue: jest.fn(),
   commentIssue: jest.fn(),
   getIssueBody: jest.fn(() => ''),
@@ -147,8 +147,8 @@ jest.mock('../../src/lib/github', () => ({
     mergedAt: '2026-08-14T11:00:00.000Z',
   })),
   resolveCommitSha: jest.fn(() => '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2'),
-  updateEpicChecklist: jest.fn(),
-  labelIssue: jest.fn(),
+  updateEpicChecklist: jest.fn(() => true),
+  labelIssue: jest.fn(() => true),
 }));
 
 jest.mock('../../src/lib/pipeline', () => ({

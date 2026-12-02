@@ -34,10 +34,10 @@ jest.mock('../../src/lib/github', () => ({
   getMergedPRForIssue: jest.fn(),
   getMergedPRMetadata: jest.fn(),
   resolveCommitSha: jest.fn(),
-  updateEpicChecklist: jest.fn(),
+  updateEpicChecklist: jest.fn(() => true),
   commentIssue: jest.fn(),
-  closeIssue: jest.fn(),
-  labelIssue: jest.fn(),
+  closeIssue: jest.fn(() => true),
+  labelIssue: jest.fn(() => true),
 }));
 
 jest.mock('../../src/lib/pipeline', () => ({
@@ -317,6 +317,8 @@ beforeEach(() => {
   mockListEpics.mockReturnValue([]);
   mockGetEpicSubIssues.mockReturnValue([]);
   mockGetIssueWithComments.mockReturnValue(null);
+  mockUpdateEpicChecklist.mockReturnValue(true);
+  mockLabelIssue.mockReturnValue(true);
   mockCloseIssue.mockReturnValue(true);
   mockGetMergedPRForIssue.mockReturnValue(null);
   mockGetMergedPRMetadata.mockReturnValue(null);
@@ -1584,6 +1586,26 @@ describe('runCommand', () => {
     expect(mockLog.error).toHaveBeenCalledWith('Epic #195 passed verification but could not be closed');
   });
 
+  test('--verify-only fails instead of reporting success when the verified epic does not close', async () => {
+    mockGetIssueWithComments.mockImplementation((_repo: string, issueNum: number) => {
+      if (issueNum === 195) {
+        return { number: 195, title: 'Parent Epic', body: '- [x] #201 Build child', labels: ['epic'] };
+      }
+      if (issueNum === 201) {
+        return { number: 201, title: 'Build child', body: 'Child body', labels: ['ready'] };
+      }
+      return null;
+    });
+    mockGetEpicSubIssues.mockReturnValue([{ number: 201, checked: true, lineIndex: 0 }]);
+    mockCloseIssue.mockReturnValue(false);
+
+    await runCommand({ verifyOnly: 195 });
+
+    expect(process.exitCode).toBe(1);
+    expect(mockLog.success).not.toHaveBeenCalledWith('Epic #195 verified and closed');
+    expect(mockLog.error).toHaveBeenCalledWith('Epic #195 passed verification but could not be closed');
+  });
+
   test('--issue dry-run processes exactly the requested standalone issue', async () => {
     mockGetIssueWithComments.mockReturnValue({
       number: 42,
@@ -1694,6 +1716,41 @@ Coordinate hosted work.
     ]);
     expect(mockUpdateEpicChecklist).toHaveBeenCalledTimes(1);
     expect(mockUpdateEpicChecklist).toHaveBeenCalledWith('owner/repo', 293, 42, true);
+  });
+
+  test('--issue reports a delegated epic checklist update failure', async () => {
+    mockGetIssueWithComments.mockReturnValue({
+      number: 42,
+      title: 'Target child',
+      body: 'Child body',
+      labels: ['ready'],
+      state: 'OPEN',
+    });
+    mockListEpics.mockReturnValue([{
+      number: 293,
+      title: 'Parent Epic',
+      body: '- [ ] #42 Target child',
+      labels: ['epic'],
+      state: 'OPEN',
+    }]);
+    mockProcessIssue.mockResolvedValue({
+      issueNum: 42,
+      title: 'Target child',
+      status: 'success',
+      testsPassing: true,
+      verifyPassing: true,
+      verifySkipped: false,
+      duration: 60,
+      filesChanged: 5,
+    });
+    mockUpdateEpicChecklist.mockReturnValue(false);
+
+    await runCommand({ issue: 42 });
+
+    expect(mockLog.error).toHaveBeenCalledWith(
+      expect.stringContaining('Epic #293 checklist update failed for sub-issue #42'),
+    );
+    expect(process.exitCode).toBe(1);
   });
 
   test('--issue rejects parent epic misuse with --epic guidance', async () => {
