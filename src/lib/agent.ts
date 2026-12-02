@@ -139,6 +139,8 @@ export type AgentOptions = {
   cwd: string;
   logFile?: string;
   verbose?: boolean;
+  /** Return only the final assistant response, excluding CLI logs and tool output. */
+  finalResponseOnly?: boolean;
   /** Timeout in milliseconds. Defaults to 30 minutes. */
   timeout?: number;
   /**
@@ -253,7 +255,14 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
         args.push('--sandbox', 'read-only');
         return { command: agentCliCommand(options.agent), args };
       }
-      args.push('--full-auto');
+      // codex-cli 0.154 removed --full-auto (deprecated since ~0.130 with
+      // "use --sandbox workspace-write instead"). `codex exec resume` rejects
+      // --sandbox, so the resume path sets the same policy via config.
+      if (options.resume) {
+        args.push('-c', 'sandbox_mode="workspace-write"');
+      } else {
+        args.push('--sandbox', 'workspace-write');
+      }
       args.push(...codexSandboxArgs(options.cwd));
       args.push('--json');
       return { command: agentCliCommand(options.agent), args };
@@ -271,6 +280,61 @@ export function buildAgentArgs(options: AgentOptions): { command: string; args: 
     default:
       throw new Error(`Unknown agent type: ${options.agent}`);
   }
+}
+
+/** Codex emits one agent_message per progress note; only the last one of a completed turn is a result. */
+function codexFinalResponse(output: string): { text: string; isError: boolean } {
+  let text = '';
+  let completed = false;
+  let failed = false;
+  try {
+    for (const line of output.split('\n').filter((line) => line.trim())) {
+      const event: unknown = JSON.parse(line);
+      if (!event || typeof event !== 'object' || !('type' in event)) throw new Error('Invalid agent event');
+      const item = 'item' in event && event.item && typeof event.item === 'object' ? event.item : undefined;
+      if (event.type === 'turn.started') {
+        text = '';
+        completed = false;
+      }
+      if (event.type === 'turn.failed') failed = true;
+      if (event.type === 'turn.completed') completed = true;
+      if (event.type === 'item.completed' && item && 'type' in item && item.type === 'agent_message') {
+        text = 'text' in item && typeof item.text === 'string' ? item.text : '';
+        completed = false;
+      }
+    }
+  } catch {
+    failed = true;
+  }
+  return { text, isError: failed || !completed || !text.trim() };
+}
+
+/** OpenCode emits tool/progress events alongside text; only a stopped final step is a result. */
+function openCodeFinalResponse(output: string): { text: string; isError: boolean } {
+  const parts = new Map<string, string>();
+  let stopped = false;
+  let failed = false;
+  try {
+    for (const line of output.split('\n').filter((line) => line.trim())) {
+      const event: unknown = JSON.parse(line);
+      if (!event || typeof event !== 'object' || !('type' in event)) throw new Error('Invalid agent event');
+      const part = 'part' in event && event.part && typeof event.part === 'object' ? event.part : undefined;
+      if (event.type === 'error') failed = true;
+      if (event.type === 'step_start') {
+        parts.clear();
+        stopped = false;
+      }
+      if (event.type === 'text' && part && 'text' in part && typeof part.text === 'string') {
+        const id = 'id' in part && typeof part.id === 'string' ? part.id : String(parts.size);
+        parts.set(id, part.text);
+      }
+      if (event.type === 'step_finish') stopped = !!part && 'reason' in part && part.reason === 'stop';
+    }
+  } catch {
+    failed = true;
+  }
+  const text = [...parts.values()].join('');
+  return { text, isError: failed || !stopped || !text.trim() };
 }
 
 const AUTH_FAILURES: Array<{
@@ -386,7 +450,7 @@ export function buildOneShotCommand(agent: AgentType, model: string, options: On
       if (options.textOnly) {
         parts.push('--sandbox', 'read-only');
       } else {
-        parts.push('--full-auto');
+        parts.push('--sandbox', 'workspace-write');
       }
       return parts.join(' ');
     }
@@ -473,6 +537,7 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
 
   const startTime = Date.now();
   const chunks: Buffer[] = [];
+  const stdoutChunks: Buffer[] = [];
   let logStream: WriteStream | undefined;
 
   if (options.logFile) {
@@ -736,6 +801,7 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
      */
     const handleStreamJson = (stream: typeof child.stdout) => (data: Buffer) => {
       chunks.push(data);
+      if (options.finalResponseOnly) stdoutChunks.push(data);
       lineBuffer += data.toString();
 
       // Process complete lines
@@ -760,11 +826,17 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
     child.stdout.on('error', () => {});
     child.stderr.on('error', () => {});
 
+    /** Final assistant response only; null for Claude, whose result event already carries it. */
+    function finalResponse(): { text: string; isError: boolean } | null {
+      if (useStreamJson) return null;
+      const stdout = Buffer.concat(stdoutChunks).toString();
+      return command === 'opencode' ? openCodeFinalResponse(stdout) : codexFinalResponse(stdout);
+    }
+
     function getOutput() {
-      if (useStructuredJson) {
-        // Return the parsed result text, not raw JSON
-        return finalResultText || Buffer.concat(chunks).toString();
-      }
+      if (options.finalResponseOnly) return finalResponse()?.text ?? finalResultText;
+      // Return the parsed result text, not raw JSON
+      if (useStructuredJson && finalResultText) return finalResultText;
       return Buffer.concat(chunks).toString();
     }
 
@@ -778,6 +850,10 @@ export async function spawnAgent(options: AgentOptions): Promise<AgentResult> {
       if (useStructuredJson && lineBuffer.trim()) {
         processStructuredJsonLine(child.stdout, lineBuffer.trim());
         lineBuffer = '';
+      }
+      if (options.finalResponseOnly) {
+        const final = finalResponse();
+        if (final ? final.isError : !sawStreamResult || !finalResultText.trim()) parsedResultIsError = true;
       }
       const finalOutput = output ?? getOutput();
       const duration = Date.now() - startTime;
