@@ -20,7 +20,7 @@ import {
 } from './session-state.js';
 import { acquireSessionLock, type SessionLockHandle } from './session-lock.js';
 import { gitLockPath, withFileLockSync } from './lease.js';
-import { setupWorktree } from './worktree.js';
+import { allowDestructiveWorktreeSetup, setupWorktree } from './worktree.js';
 import type { Config } from './config.js';
 import type { PipelineResult, GateResult } from './pipeline.js';
 import type { QueueEpicLink, QueueSessionContext } from './epic-queue.js';
@@ -169,6 +169,35 @@ export type SessionWebAppArtifacts = {
   updatedAt: string;
 };
 
+export type VerifySessionMetadata = {
+  epicNumber: number;
+  status: 'running' | 'pass' | 'needs-human-input' | 'skipped' | 'failure';
+  verdict: 'pass' | 'partial' | 'fail' | null;
+  closedEpic: boolean;
+};
+
+export type EpicVerificationAudit = {
+  epicNumber: number;
+  pinnedRef: string;
+  /** Null only when the requested ref could not be resolved. */
+  pinnedSha: string | null;
+  /** SHA reported by the verifier; null when no agent verdict was produced. */
+  inspectedRef: string | null;
+  resolvedAt: string;
+  mergedPRs: Array<{
+    issueNum: number;
+    url: string;
+    mergeCommitSha: string;
+  }>;
+  verdict: 'pass' | 'partial' | 'fail' | 'unavailable';
+  verifiedAt: string;
+  agent: {
+    resume: false;
+    memoryMode: 'fresh';
+  };
+  error?: string;
+};
+
 export type DurableSessionManifest = {
   version: 1;
   sessionId: string;
@@ -226,7 +255,10 @@ export type DurableSessionManifest = {
     timestamp: string;
   }>;
   cleanup?: SessionCleanupManifest;
+  /** Immutable snapshot and agent-session metadata for the latest epic gate. */
+  epicVerification?: EpicVerificationAudit;
   epic?: number;
+  verification?: VerifySessionMetadata;
   queue?: QueueSessionContext;
 };
 
@@ -293,6 +325,21 @@ export type CreateSessionOptions = {
   slugOverride?: string;
 };
 
+export type SessionWorktreePreparation = {
+  /** Commit message used when preparation staged generated files. */
+  commitMessage: string;
+  /** Worktree-relative generated paths that preparation validated and staged. */
+  paths: string[];
+};
+
+export type EnsureSessionWorktreeOptions = {
+  createDraftPr?: boolean;
+  /** Runs after checkout setup but before the session branch is pushed or its PR is opened. */
+  prepare?: (
+    worktreePath: string,
+  ) => SessionWorktreePreparation | void | Promise<SessionWorktreePreparation | void>;
+};
+
 const RESUMABLE_STATUSES = new Set<SessionStatus>([
   'running',
   'human_input_requested',
@@ -327,6 +374,19 @@ function writeManifestFile(filePath: string, manifest: DurableSessionManifest): 
   const tmpPath = `${filePath}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(manifest, null, 2) + '\n');
   renameSync(tmpPath, filePath);
+}
+
+/** Write the audit used by a standalone `--verify-only` session. */
+export function writeEpicVerificationAuditArtifact(
+  sessionDir: string,
+  audit: EpicVerificationAudit,
+): string {
+  const filePath = join(sessionDir, 'epic-verification.json');
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(audit, null, 2) + '\n');
+  renameSync(tmpPath, filePath);
+  return filePath;
 }
 
 export function hashPromptText(prompt: string): string {
@@ -405,6 +465,14 @@ export function updateSessionManifest(
   };
   writeManifestFile(filePath, next);
   return next;
+}
+
+/** Persist the latest epic verification snapshot in a durable session manifest. */
+export function recordEpicVerificationAudit(
+  session: Pick<SessionContext, 'resultsDir' | 'manifestPath'>,
+  audit: EpicVerificationAudit,
+): DurableSessionManifest | null {
+  return updateSessionManifest(session, { epicVerification: audit });
 }
 
 function upsertIssue(
@@ -1240,6 +1308,100 @@ export function createSession(config: Config, options?: CreateSessionOptions): S
 }
 
 /**
+ * Create a lightweight verify-only session without a worktree or session branch.
+ * Verify sessions retain their historical flat directory layout so existing log
+ * paths remain valid, while gaining the same durable manifest and trace joins as
+ * normal sessions.
+ */
+export function createVerifySession(config: Config, epicNum: number): SessionContext {
+  const now = new Date();
+  const startedAt = now.toISOString();
+  const name = `verify-${epicNum}-${now.getTime()}`;
+  const projectDir = process.cwd();
+  const resultsDir = join(projectDir, '.alpha-loop', 'sessions', name);
+  const logsDir = join(resultsDir, 'logs');
+  const manifestPath = sessionManifestPath(resultsDir);
+  const traceDir = runDir(name, projectDir);
+  const session: SessionContext = {
+    id: sessionIdFromName(name),
+    name,
+    branch: config.baseBranch,
+    startedAt,
+    resultsDir,
+    logsDir,
+    manifestPath,
+    results: [],
+    pendingBackgroundTasks: [],
+    epic: epicNum,
+  };
+
+  if (config.dryRun) return session;
+
+  mkdirSync(resultsDir, { recursive: true });
+  mkdirSync(logsDir, { recursive: true });
+  const manifest: DurableSessionManifest = {
+    version: 1,
+    sessionId: session.id!,
+    name,
+    issueNumber: null,
+    issueNumbers: [],
+    parentEpicNumber: epicNum,
+    parentEpicTitle: null,
+    branch: config.baseBranch,
+    baseBranch: config.baseBranch,
+    prUrl: null,
+    sessionPrUrl: null,
+    status: 'running',
+    stage: 'verify',
+    labels: [],
+    feedback: initialHumanFeedbackState('running', startedAt),
+    harness: {
+      agent: config.agent,
+      model: config.model,
+      reviewModel: config.reviewModel,
+      command: config.agent,
+      testCommand: config.testCommand,
+    },
+    command: config.agent,
+    worktree: null,
+    lastKnownBranch: null,
+    currentIssue: null,
+    issues: [],
+    prompts: [],
+    promptPath: null,
+    promptHash: null,
+    transcripts: [],
+    transcriptPath: null,
+    logs: {
+      sessionDir: projectRelative(resultsDir, projectDir),
+      logsDir: projectRelative(logsDir, projectDir),
+      traceDir: projectRelative(traceDir, projectDir),
+      files: [],
+    },
+    screenshots: [],
+    previewUrl: null,
+    timestamps: {
+      createdAt: startedAt,
+      startedAt,
+      updatedAt: startedAt,
+    },
+    lastEventId: null,
+    policyDecisions: [],
+    errors: [],
+    epic: epicNum,
+    verification: {
+      epicNumber: epicNum,
+      status: 'running',
+      verdict: null,
+      closedEpic: false,
+    },
+  };
+  writeManifestFile(manifestPath, manifest);
+  log.info(`Verify session manifest saved: ${manifestPath}`);
+  return session;
+}
+
+/**
  * Lazily create or reuse the checkout that owns the session branch. Session
  * setup, review, reconciliation, learning commits, and finalization all share
  * this path so a run never changes the main checkout's HEAD.
@@ -1247,7 +1409,7 @@ export function createSession(config: Config, options?: CreateSessionOptions): S
 export async function ensureSessionWorktree(
   session: SessionContext,
   config: Config,
-  options: { createDraftPr?: boolean } = {},
+  options: EnsureSessionWorktreeOptions = {},
 ): Promise<string | null> {
   if (config.dryRun || session.branch === config.baseBranch) return null;
   if (session.worktreePath) return session.worktreePath;
@@ -1266,8 +1428,11 @@ export async function ensureSessionWorktree(
     return Boolean(remoteCheck.stdout.trim());
   });
 
+  const issueNum = session.currentIssueNum ?? session.epic ?? 0;
   const worktree = await setupWorktree({
-    issueNum: session.currentIssueNum ?? session.epic ?? 0,
+    issueNum,
+    allowDestructive: allowDestructiveWorktreeSetup(config, issueNum),
+    checkDestructivePermission: () => allowDestructiveWorktreeSetup(config, issueNum),
     projectDir,
     baseBranch: branchSource,
     branch: session.branch,
@@ -1275,17 +1440,65 @@ export async function ensureSessionWorktree(
     skipInstall: config.skipInstall,
     setupCommand: config.webApp?.setupCommand || config.setupCommand,
   });
-  session.worktreePath = worktree.path;
+
+  if (config.autoMerge && remoteExists) {
+    const reconciled = withFileLockSync(gitLockPath(projectDir),
+      () => reconcileSessionBranchWithRemote(session.branch, worktree.path));
+    if (!reconciled) {
+      throw new Error(`Failed to reconcile existing session branch ${session.branch} before preparation`);
+    }
+  }
 
   if (config.autoMerge && !remoteExists) {
     withFileLockSync(gitLockPath(projectDir), () => {
       if (worktree.resumed) {
+        if (!allowDestructiveWorktreeSetup(config, issueNum)) {
+          throw new Error(`Refusing destructive session reset for issue #${issueNum}, branch ${session.branch}, worktree ${worktree.path}: requires ownership of the live issue-${issueNum} lease`);
+        }
         const reset = exec(`git reset --hard ${shellQuote(`origin/${branchSource}`)}`, { cwd: worktree.path });
         if (reset.exitCode !== 0) {
           throw new Error(`Failed to reset stale session branch ${session.branch}: ${reset.stderr}`);
         }
       }
-      exec(`git commit --allow-empty -m ${shellQuote(`chore: start session ${session.name}`)}`, { cwd: worktree.path });
+    });
+  }
+
+  // From here this run owns the checkout, so a failed preparation is still
+  // cleaned up. A refused reset above is never cached: a retry must not skip the
+  // ownership checks, nor the caller's finally block clean up that checkout.
+  session.worktreePath = worktree.path;
+
+  const preparation = await options.prepare?.(worktree.path);
+  const preparationPaths = Array.from(new Set(
+    preparation?.paths.map((preparedPath) => preparedPath.trim()).filter(Boolean) ?? [],
+  ));
+  let preparedChanges = false;
+  if (preparationPaths.length > 0) {
+    const pathspecs = preparationPaths.map((preparedPath) => shellQuote(preparedPath)).join(' ');
+    const preparedDiff = exec(`git diff --cached --quiet -- ${pathspecs}`, { cwd: worktree.path });
+    preparedChanges = preparedDiff.exitCode !== 0;
+    if (preparedChanges) {
+      const commitResult = withFileLockSync(gitLockPath(projectDir), () => exec(
+        `git commit -m ${shellQuote(preparation?.commitMessage ?? `chore: prepare session ${session.name}`)} -- ${pathspecs}`,
+        { cwd: worktree.path },
+      ));
+      if (commitResult.exitCode !== 0) {
+        throw new Error(`Failed to commit prepared session files: ${commitResult.stderr || commitResult.stdout}`);
+      }
+    }
+  }
+
+  if (config.autoMerge && !remoteExists) {
+    withFileLockSync(gitLockPath(projectDir), () => {
+      if (!preparedChanges) {
+        const startCommit = exec(
+          `git commit --allow-empty -m ${shellQuote(`chore: start session ${session.name}`)}`,
+          { cwd: worktree.path },
+        );
+        if (startCommit.exitCode !== 0) {
+          throw new Error(`Failed to create initial session commit: ${startCommit.stderr || startCommit.stdout}`);
+        }
+      }
       const pushResult = exec(`git push origin ${shellQuote(session.branch)}`, { cwd: worktree.path });
       if (pushResult.exitCode !== 0) {
         throw new Error(`Failed to push session branch ${session.branch}: ${pushResult.stderr}`);
@@ -1318,6 +1531,13 @@ export async function ensureSessionWorktree(
         log.warn('Could not create draft session PR — will create during finalization');
       }
     }
+  } else if (config.autoMerge && preparedChanges) {
+    const pushResult = withFileLockSync(gitLockPath(projectDir),
+      () => exec(`git push origin ${shellQuote(session.branch)}`, { cwd: worktree.path }));
+    if (pushResult.exitCode !== 0) {
+      throw new Error(`Failed to push prepared session files to ${session.branch}: ${pushResult.stderr}`);
+    }
+    log.success(`Updated session branch preparation: ${session.branch}`);
   } else if (config.autoMerge) {
     log.info(`Session branch already exists: ${session.branch}`);
   }
@@ -1683,7 +1903,9 @@ export async function finalizeSession(
     const boardStatus = config.autoMerge ? 'In Review' : 'Done';
     for (const r of session.results) {
       if (r.status === 'success' && !isRecoveredSessionResult(r) && config.project > 0) {
-        updateProjectStatus(config.repo, config.project, config.repoOwner, r.issueNum, boardStatus);
+        if (!updateProjectStatus(config.repo, config.project, config.repoOwner, r.issueNum, boardStatus)) {
+          log.warn(`Session PR created, but project status for issue #${r.issueNum} was not updated to ${boardStatus}`);
+        }
       }
     }
 

@@ -243,6 +243,11 @@ agent: ${answers.agent}
 base_branch: ${answers.baseBranch}
 label: ready                  # Issues with this label are queued for the loop
 auto_merge: ${answers.autoMerge}            # Auto-merge PRs to session branch when checks pass
+# GitHub check gate for issue PRs. Empty rollups block by default.
+merge_gate:
+  require_checks: true
+  timeout_seconds: 900
+  on_timeout: block
 # merge_to: ""                # Reuse an existing session branch instead of creating one
 # auto_cleanup: true          # Delete worktrees and branches after success
 # prefer_epics: false         # Auto-pick a single open epic instead of prompting
@@ -383,11 +388,12 @@ automation_policy:
 #     interval_minutes: 30      # Positive integer; either threshold triggers QA
 #   ship:
 #     enabled: true
-#     merge: false             # Report-only until you set this to true
+#     merge: false             # Update/merge session PRs only when true
 #     admin_merge: false       # Use gh pr merge --admin to bypass required reviews
 #     require_checks: true     # Never merge a PR with no CI checks
 #     checks_timeout_minutes: 60
 #     interval_seconds: 300
+#     release_every: 0         # Open a release PR after N releasable commits (0 = disabled)
 #     merge_method: squash     # squash | merge | rebase
 #     head_prefixes:
 #       - session/

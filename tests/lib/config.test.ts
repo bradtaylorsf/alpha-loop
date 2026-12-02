@@ -174,10 +174,89 @@ max_test_retries: 5
     expect(config.dryRun).toBe(false);
     expect(config.skipTests).toBe(false);
     expect(config.autoMerge).toBe(true);
+    expect(config.mergeGate).toEqual({
+      requireChecks: true,
+      timeoutSeconds: 900,
+      onTimeout: 'block',
+    });
     expect(config.autoCleanup).toBe(true);
     expect(config.sessionRetention).toEqual({
       pausedWorktreeDays: 0,
       completedWorktreeDays: 30,
+    });
+  });
+
+  it('loads merge gate settings from nested config', () => {
+    writeFileSync(
+      join(tempDir, '.alpha-loop.yaml'),
+      `merge_gate:
+  require_checks: false
+  timeout_seconds: 120
+  on_timeout: warn
+`,
+    );
+
+    const config = loadConfig();
+
+    expect(config.mergeGate).toEqual({
+      requireChecks: false,
+      timeoutSeconds: 120,
+      onTimeout: 'warn',
+    });
+  });
+
+  it('warns and falls back per field for invalid merge gate settings', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation();
+    writeFileSync(
+      join(tempDir, '.alpha-loop.yaml'),
+      `merge_gate:
+  require_checks: yes
+  timeout_seconds: 0
+  on_timeout: merge-anyway
+`,
+    );
+
+    const config = loadConfig();
+
+    expect(config.mergeGate).toEqual({
+      requireChecks: true,
+      timeoutSeconds: 900,
+      onTimeout: 'block',
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('merge_gate.require_checks'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('merge_gate.timeout_seconds'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('merge_gate.on_timeout'));
+    warn.mockRestore();
+  });
+
+  it('rejects a merge gate timeout that floors below one second', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation();
+    writeFileSync(
+      join(tempDir, '.alpha-loop.yaml'),
+      `merge_gate:
+  timeout_seconds: 0.5
+`,
+    );
+
+    expect(loadConfig().mergeGate.timeoutSeconds).toBe(900);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('merge_gate.timeout_seconds'));
+
+    expect(loadConfig({
+      mergeGate: { timeoutSeconds: 0.5 } as Config['mergeGate'],
+    }).mergeGate.timeoutSeconds).toBe(900);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('mergeGate.timeoutSeconds override'));
+    warn.mockRestore();
+  });
+
+  it('merges partial programmatic merge gate overrides without dropping safe defaults', () => {
+    const config = loadConfig({
+      mergeGate: { timeoutSeconds: 45 } as Config['mergeGate'],
+    });
+
+    expect(config.mergeGate).toEqual({
+      requireChecks: true,
+      timeoutSeconds: 45,
+      onTimeout: 'block',
     });
   });
 
@@ -538,6 +617,19 @@ events:
     }));
   });
 
+  it('accepts all factory lifecycle destination filters', () => {
+    const names = ['factory.question.asked', 'factory.pr.shipped', 'factory.worker.failed', 'factory.stopped'];
+    writeFileSync(join(tempDir, '.alpha-loop.yaml'), `repo: owner/repo
+events:
+  destinations:
+    factory:
+      type: log
+      events: [${names.join(', ')}]
+`);
+
+    expect(loadConfig().events?.destinations.factory.events).toEqual(names);
+  });
+
   it('loads automation policy guardrails from YAML', () => {
     writeFileSync(
       join(tempDir, '.alpha-loop.yaml'),
@@ -754,6 +846,21 @@ pipeline:
     expect(resolved.agent).toBe('codex');
     expect(resolved.model).toBe('gpt-4o');
   });
+
+  it('does not inherit a top-level model when only the pipeline agent changes', () => {
+    writeFileSync(
+      join(tempDir, '.alpha-loop.yaml'),
+      `repo: owner/repo
+agent: claude
+model: claude-sonnet-4-6
+pipeline:
+  implement:
+    agent: codex
+`,
+    );
+    const resolved = resolveStepConfig(loadConfig(), 'implement');
+    expect(resolved).toEqual({ agent: 'codex', model: '' });
+  });
 });
 
 describe('estimateCost', () => {
@@ -767,9 +874,21 @@ describe('estimateCost', () => {
     expect(cost).toBe(90.0); // 15 + 75
   });
 
-  it('returns 0 for unknown model', () => {
+  it('returns null for unknown model and warns once per key', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const cost = estimateCost('unknown-model', 10000, 5000, pricing);
-    expect(cost).toBe(0);
+    const repeated = estimateCost('unknown-model', 10000, 5000, pricing);
+    expect(cost).toBeNull();
+    expect(repeated).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('preserves an explicit free price', () => {
+    expect(estimateCost('local-free', 10000, 5000, {
+      ...pricing,
+      'local-free': { input: 0, output: 0 },
+    })).toBe(0);
   });
 
   it('handles zero tokens', () => {
@@ -1167,10 +1286,25 @@ routing:
 });
 
 describe('factory config', () => {
+  it.each(['-1', 'true', '"5"', 'null'])('warns and disables invalid release cadence %s', raw => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      writeFileSync(join(tempDir, '.alpha-loop.yaml'), `factory:\n  ship:\n    release_every: ${raw}\n`);
+      expect(loadConfig().factory?.ship.releaseEvery).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('factory.ship.release_every'));
+    } finally { warn.mockRestore(); }
+  });
+
+  it('uses the existing integer parser convention for fractional release cadence', () => {
+    writeFileSync(join(tempDir, '.alpha-loop.yaml'), 'factory:\n  ship:\n    release_every: 3.8\n');
+    expect(loadConfig().factory?.ship.releaseEvery).toBe(3);
+  });
+
   it('populates factory defaults when the YAML has no factory block', () => {
     const config = loadConfig();
     expect(config.factory).toEqual(DEFAULT_FACTORY_CONFIG);
     expect(config.factory?.ship.merge).toBe(false);
+    expect(config.factory?.ship.releaseEvery).toBe(0);
     expect(config.factory?.ship.requireChecks).toBe(true);
   });
 
@@ -1202,6 +1336,7 @@ describe('factory config', () => {
     require_checks: false
     checks_timeout_minutes: 15
     interval_seconds: 60
+    release_every: 5
     merge_method: rebase
     head_prefixes:
       - session/
@@ -1237,6 +1372,7 @@ describe('factory config', () => {
         requireChecks: false,
         checksTimeoutMinutes: 15,
         intervalSeconds: 60,
+        releaseEvery: 5,
         mergeMethod: 'rebase',
         headPrefixes: ['session/', 'agent/'],
       },
@@ -1338,6 +1474,7 @@ describe('factory config', () => {
     });
     expect(config.factory?.developers).toBe(5);
     expect(config.factory?.ship.merge).toBe(false);
+    expect(config.factory?.ship.releaseEvery).toBe(0);
   });
 
   it('parses QA cadence and retains defaults for invalid thresholds', () => {

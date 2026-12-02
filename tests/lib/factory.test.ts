@@ -18,14 +18,19 @@ jest.mock('../../src/lib/feedback', () => ({
 jest.mock('../../src/lib/rate-limit', () => ({
   ghExec: jest.fn(() => { throw new Error('real ghExec called'); }),
 }));
+jest.mock('../../src/lib/factory-release', () => ({
+  inspectFactoryRelease: jest.fn(() => { throw new Error('real release inspection called'); }),
+  createFactoryRelease: jest.fn(() => { throw new Error('real release creation called'); }),
+}));
 jest.mock('../../src/lib/preflight', () => ({
   runPreflight: jest.fn(() => { throw new Error('real runPreflight called'); }),
 }));
 
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
-import { DEFAULT_FACTORY_CONFIG, resolveFactoryPaths, type Config, type FactoryConfig, type FactoryPaths } from '../../src/lib/config.js';
+import { join, relative, resolve } from 'node:path';
+import { DEFAULT_DAEMON_CONFIG, DEFAULT_FACTORY_CONFIG, resolveFactoryPaths, type Config, type FactoryConfig, type FactoryPaths } from '../../src/lib/config.js';
+import { acquireDaemonLock, daemonLockPath, runDaemonLoop, type DaemonActions, type DaemonLockPayload } from '../../src/lib/daemon.js';
 import {
   answerEventId,
   applyIssueAnswer,
@@ -41,12 +46,14 @@ import {
 import { appendIdea, ensureInboxFile, readInbox, updateIdea } from '../../src/lib/factory-inbox.js';
 import { answerQuestion, askQuestion, markQuestion, readQuestions, type FactoryQuestion } from '../../src/lib/factory-questions.js';
 import type { ShipPr } from '../../src/lib/factory-ship.js';
+import { inspectFactoryRelease, createFactoryRelease, type DueRelease } from '../../src/lib/factory-release.js';
 import type { WorkerExit, WorkerHandle } from '../../src/lib/factory-workers.js';
 import { acquireLease, listLeases, readLease } from '../../src/lib/lease.js';
 import type { Issue } from '../../src/lib/github.js';
 import { ingestFeedback } from '../../src/lib/feedback.js';
 import { commentIssue, labelIssue } from '../../src/lib/github.js';
 import { ghExec } from '../../src/lib/rate-limit.js';
+import { emitFactoryEvent, type EmitFactoryEventInput, type FactoryEventName } from '../../src/lib/events.js';
 import { log } from '../../src/lib/logger.js';
 
 const mockIngest = ingestFeedback as jest.Mock;
@@ -151,6 +158,7 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship' | 'qa'>> & {
     testCommand: 'true',
     dryRun: false,
     factory: factoryConfig,
+    daemon: { ...DEFAULT_DAEMON_CONFIG, lock: { ...DEFAULT_DAEMON_CONFIG.lock, path: join(root, 'daemon.lock') } },
   } as unknown as Config;
   const paths = resolveFactoryPaths(config);
 
@@ -186,6 +194,8 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship' | 'qa'>> & {
     killQaProcess: jest.fn(),
     cleanupQa: jest.fn(() => []),
     listShippable: jest.fn((): ShipPr[] => []),
+    inspectRelease: jest.fn(() => ({ status: 'skipped', reason: 'not due' })),
+    createRelease: jest.fn(() => ({ status: 'created', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' }, url: 'https://github.com/o/r/pull/99' })),
     updateBranch: jest.fn(() => ({ updated: true, conflict: false })),
     merge: jest.fn(() => ({ merged: true })),
     applyAnswer: jest.fn(() => ({ applied: true, note: 'commented' })),
@@ -193,6 +203,7 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship' | 'qa'>> & {
     prepare: jest.fn(async () => {}),
     defaultBranch: jest.fn(() => 'master'),
     closeIssue: jest.fn(() => true),
+    emitEvent: jest.fn(async () => {}),
   } as unknown as MockActions;
 
   return {
@@ -208,6 +219,11 @@ function harness(factory: Partial<Omit<FactoryConfig, 'pm' | 'ship' | 'qa'>> & {
     state: () => JSON.parse(readFileSync(paths.statePath, 'utf-8')) as FactoryState,
     questions: () => readQuestions(paths.questionsPath),
   };
+}
+
+function notifications(h: Harness, type?: FactoryEventName): EmitFactoryEventInput[] {
+  const inputs = h.actions.emitEvent.mock.calls.map(([input]) => input as EmitFactoryEventInput);
+  return type ? inputs.filter((input) => input.type === type) : inputs;
 }
 
 /** Seed state.json memory: these PRs were finished by this factory's developers (so the shipper may act on them). */
@@ -249,6 +265,178 @@ describe('resolveFactoryRun', () => {
     expect(r.shipMerge).toBe(true);
     expect(r.baseBranch).toBe('feat/x');
     expect(resolveFactoryRun(h.config, {}).shipMerge).toBe(false);
+  });
+});
+
+describe('runFactory — daemon exclusion', () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(process, 'cwd').mockReturnValue(root);
+    jest.mocked(log.warn).mockClear();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+  });
+
+  function seedDaemon(h: Harness, patch: Partial<DaemonLockPayload> = {}, raw?: string) {
+    const daemon = { ...DEFAULT_DAEMON_CONFIG, ...h.config.daemon, lock: { ...DEFAULT_DAEMON_CONFIG.lock, ...h.config.daemon?.lock } };
+    // The mocked cwd controls path resolution; fixture writes stay absolute.
+    daemon.lock.path = resolve(root, daemonLockPath(daemon));
+    const lock = acquireDaemonLock(h.config, daemon, { now: new Date(T0), isPidAlive: () => true });
+    const original = raw ?? JSON.stringify({ ...lock.payload, pid: 4242, ...patch });
+    writeFileSync(lock.path, original);
+    return { path: resolve(root, lock.path), original };
+  }
+
+  it.each(['default', 'relative', 'absolute', 'partial config'])('refuses a live daemon with a %s path before work and releases only its own lease', async (pathKind) => {
+    const h = harness();
+    if (pathKind === 'default') delete h.config.daemon;
+    if (pathKind === 'relative') h.config.daemon!.lock.path = relative(process.cwd(), join(root, 'daemon.lock'));
+    if (pathKind === 'partial config') Object.assign(h.config, { daemon: { lock: { path: join(root, 'daemon.lock') } } });
+    const lock = seedDaemon(h);
+    const isPidAlive = jest.fn(() => {
+      // Our lease must be published before checking the competing daemon.
+      expect(readLease(h.paths.stateDir, 'factory')?.pid).toBe(process.pid);
+      return true;
+    });
+    const options = { once: true, isPidAlive };
+
+    await expect(h.run(options)).rejects.toMatchObject({
+      name: 'DaemonLockError', path: lock.path,
+      message: `Cannot start alpha-loop factory: alpha-loop daemon is already running (pid 4242). Lock: ${lock.path}`,
+    });
+
+    expect(isPidAlive).toHaveBeenCalledWith(4242);
+    for (const action of ['prepare', 'preflight', 'pollReady', 'spawnDeveloper', 'spawnPm', 'listShippable'] as const) {
+      expect(h.actions[action]).not.toHaveBeenCalled();
+    }
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+    expect(existsSync(h.paths.inboxPath)).toBe(false);
+    expect(existsSync(h.paths.statePath)).toBe(false);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'dead owner', patch: {}, alive: false },
+    { name: 'expired heartbeat', patch: { updatedAt: new Date(T0 - 25 * 60 * 60 * 1000).toISOString() }, alive: true },
+    { name: 'invalid timestamp', patch: { updatedAt: 'invalid' }, alive: true },
+    { name: 'invalid JSON', patch: {}, alive: true, raw: '{broken' },
+    { name: 'incomplete payload', patch: {}, alive: true, raw: '{}' },
+  ])('reports a $name once across ticks and leaves it untouched', async ({ patch, alive, raw }) => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    const lock = seedDaemon(h, patch, raw);
+
+    const result = await h.run({ maxTicks: 3, isPidAlive: () => alive });
+
+    expect(result.ticks).toBe(3);
+    expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    expect(h.actions.pollReady).toHaveBeenCalledTimes(3);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith(`Ignoring stale daemon lock: ${lock.path}`);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+  });
+
+  it('uses the configured daemon expiration and honors disabled TTL', async () => {
+    const h = harness();
+    h.config.daemon!.lock.staleAfterSeconds = 0;
+    const lock = seedDaemon(h, { updatedAt: new Date(T0 - 25 * 60 * 60 * 1000).toISOString() });
+
+    await expect(h.run({ once: true, isPidAlive: () => true })).rejects.toMatchObject({ path: lock.path });
+
+    h.config.daemon!.lock.staleAfterSeconds = 60;
+    expect((await h.run({ once: true, isPidAlive: () => true })).ticks).toBe(1);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it('respects an existing daemon lock even when lock creation is disabled in config', async () => {
+    const h = harness();
+    h.config.daemon!.lock.enabled = false;
+    const lock = seedDaemon(h);
+
+    await expect(h.run({ once: true, isPidAlive: () => true })).rejects.toMatchObject({ path: lock.path });
+    expect(h.actions.prepare).not.toHaveBeenCalled();
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it('starts silently when the daemon lock is missing', async () => {
+    const h = harness();
+    delete h.config.daemon;
+    const isPidAlive = jest.fn(() => false);
+
+    expect((await h.run({ once: true, isPidAlive })).ticks).toBe(1);
+
+    expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(isPidAlive).not.toHaveBeenCalled();
+    expect(existsSync(daemonLockPath(DEFAULT_DAEMON_CONFIG))).toBe(false);
+  });
+
+  it('keeps dry run read-only and exempt from a live daemon lock', async () => {
+    const h = harness();
+    const lock = seedDaemon(h);
+    const isPidAlive = jest.fn(() => true);
+
+    expect((await h.run({ dryRun: true, isPidAlive })).status).toBe('dry-run');
+
+    expect(h.actions.prepare).not.toHaveBeenCalled();
+    expect(h.actions.preflight).not.toHaveBeenCalled();
+    expect(h.actions.spawnDeveloper).not.toHaveBeenCalled();
+    expect(h.actions.spawnPm).not.toHaveBeenCalled();
+    expect(isPidAlive).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(existsSync(h.paths.stateDir)).toBe(false);
+    expect(readFileSync(lock.path, 'utf-8')).toBe(lock.original);
+  });
+
+  it.each(['daemon', 'factory'])('excludes an overlapping startup when the %s starts first', async (first) => {
+    const h = harness();
+    const daemon = h.config.daemon!;
+    const actions: DaemonActions = {
+      triage: jest.fn().mockResolvedValue(undefined),
+      pollFeedback: jest.fn().mockResolvedValue({ status: 'processed', processed: 0 }),
+      pollIssues: jest.fn().mockReturnValue([]),
+      runIssue: jest.fn(), resumeIssue: jest.fn(),
+      emitEvent: jest.fn().mockResolvedValue({ event: {}, deliveries: [] }),
+    };
+    const daemonOptions = { onceTick: true, now: () => new Date(T0), isPidAlive: () => true, installSignalHandlers: false };
+    const factoryOptions = { once: true, isPidAlive: () => true };
+
+    if (first === 'daemon') {
+      let overlap: Promise<void> | undefined;
+      await runDaemonLoop(h.config, daemon, actions, {
+        ...daemonOptions,
+        now: () => {
+          // Start the factory after the daemon publishes its lock but before
+          // the daemon checks the factory lease or emits its startup event.
+          if (!overlap && existsSync(daemonLockPath(daemon))) {
+            overlap = expect(h.run(factoryOptions)).rejects.toMatchObject({ path: daemonLockPath(daemon) });
+          }
+          return new Date(T0);
+        },
+      });
+      expect(overlap).toBeDefined();
+      await overlap;
+      expect(actions.triage).toHaveBeenCalledTimes(1);
+      expect(h.actions.prepare).not.toHaveBeenCalled();
+    } else {
+      h.actions.prepare.mockImplementation(async () => {
+        const lease = readLease(h.paths.stateDir, 'factory');
+        await expect(runDaemonLoop(h.config, daemon, actions, daemonOptions)).rejects.toMatchObject({
+          path: join(h.paths.stateDir, 'factory.lock'),
+        });
+        expect(readLease(h.paths.stateDir, 'factory')).toEqual(lease);
+      });
+      expect((await h.run(factoryOptions)).ticks).toBe(1);
+      expect(actions.emitEvent).not.toHaveBeenCalled();
+      expect(actions.triage).not.toHaveBeenCalled();
+      expect(h.actions.prepare).toHaveBeenCalledTimes(1);
+    }
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(existsSync(daemonLockPath(daemon))).toBe(false);
   });
 });
 
@@ -381,6 +569,18 @@ describe('runFactory — reaping developers', () => {
     expect(byKey.get('dev:2:failed')!.context).toContain('/logs/');
     expect(byKey.get('dev:4:failed')!.context).toContain('no result file');
     expect(summary.counts.questionsAsked).toBe(3);
+    expect(notifications(h, 'factory.worker.failed').map((e) => e.context?.issueNumber)).toEqual([2, 4]);
+    expect(notifications(h, 'factory.worker.failed')[0].context).toEqual(expect.objectContaining({
+      error: 'tests failed',
+      metadata: expect.objectContaining({ role: 'developer', workerId: h.devs[1].handle.id, logPath: h.devs[1].handle.logPath }),
+    }));
+    expect(notifications(h, 'factory.question.asked').map((e) => e.context?.issueNumber)).toEqual([2, 3, 4]);
+    const waiting = notifications(h, 'factory.question.asked')[1];
+    expect(waiting.context).toEqual(expect.objectContaining({
+      question: byKey.get('dev:3:waiting')!.question,
+      resumeInstructions: expect.stringContaining(`alpha-loop factory answer ${byKey.get('dev:3:waiting')!.id}`),
+      metadata: expect.objectContaining({ questionId: byKey.get('dev:3:waiting')!.id, questionKey: 'dev:3:waiting', role: 'developer', questionsPath: h.paths.questionsPath }),
+    }));
     // Success triggers an immediate ship pass (initial pass + triggered pass).
     expect(h.actions.listShippable).toHaveBeenCalledTimes(2);
     expect(listLeases(h.paths.leasesDir)).toEqual([]);
@@ -397,6 +597,8 @@ describe('runFactory — reaping developers', () => {
 
     expect(h.actions.spawnDeveloper).toHaveBeenCalledTimes(1);
     expect(h.state().lastPlan.skipped).toEqual([expect.objectContaining({ issue: 2, reason: 'failed' })]);
+    expect(notifications(h, 'factory.worker.failed')).toHaveLength(1);
+    expect(notifications(h, 'factory.question.asked')).toHaveLength(1);
   });
 
   it('does not re-dispatch an issue that paused (waiting) earlier in this run', async () => {
@@ -448,6 +650,8 @@ describe('runFactory — reaping developers', () => {
     const q = h.questions().find((x) => x.key === 'dev:7:failed');
     expect(q?.context).toContain('exceeding 1 minute');
     expect(summary.status).toBe('drained');
+    expect(notifications(h, 'factory.worker.failed')).toHaveLength(1);
+    expect(notifications(h, 'factory.worker.failed')[0].context?.metadata?.timedOut).toBe(true);
   });
 });
 
@@ -464,6 +668,11 @@ describe('runFactory — questions', () => {
     expect(qs).toHaveLength(1);
     expect(qs[0]).toEqual(expect.objectContaining({ key: 'ship:7:checks-failing', role: 'shipper', pr: 7, issue: 70 }));
     expect(summary.counts.questionsAsked).toBe(1);
+    expect(notifications(h, 'factory.question.asked')).toHaveLength(1);
+    expect(notifications(h, 'factory.question.asked')[0].context).toEqual(expect.objectContaining({
+      issueNumber: 70, prNumber: 7, prUrl: 'https://github.com/o/r/pull/7',
+      metadata: expect.objectContaining({ role: 'shipper', questionId: qs[0].id, questionKey: qs[0].key }),
+    }));
   });
 
   it('applies answered issue, idea, and ship questions and marks them applied', async () => {
@@ -642,6 +851,18 @@ describe('runFactory — PM', () => {
     } else {
       expect(qs).toHaveLength(0);
     }
+    const asked = notifications(h, 'factory.question.asked');
+    expect(asked).toHaveLength(qs.length);
+    if (qs.length) expect(asked[0].context).toEqual(expect.objectContaining({
+      question: qs[0].question,
+      metadata: expect.objectContaining({ role: 'pm', ideaId: idea.id, questionId: qs[0].id }),
+    }));
+    const failures = notifications(h, 'factory.worker.failed');
+    expect(failures).toHaveLength(c.exit.exitCode === 0 ? 0 : 1);
+    if (failures.length) expect(failures[0].context).toEqual(expect.objectContaining({
+      error: expect.any(String),
+      metadata: expect.objectContaining({ role: 'pm', ideaId: idea.id, workerId: h.pms[0].handle.id, logPath: h.pms[0].handle.logPath }),
+    }));
   });
 
   it('kills a PM worker that runs far past its timeout and counts it as a failed attempt', async () => {
@@ -658,6 +879,10 @@ describe('runFactory — PM', () => {
 
     expect(h.pms[0].kills).toEqual(['SIGTERM']);
     expect(readInbox(h.paths.inboxPath).find((i) => i.id === idea.id)).toEqual(expect.objectContaining({ status: 'pending', meta: { attempts: '1' } }));
+    expect(notifications(h, 'factory.worker.failed')).toHaveLength(1);
+    expect(notifications(h, 'factory.worker.failed')[0].context).toEqual(expect.objectContaining({
+      error: 'PM worker timed out', metadata: expect.objectContaining({ timedOut: true, attempt: 1 }),
+    }));
   });
 
   it('does not ingest ideas when the PM is disabled', async () => {
@@ -690,6 +915,10 @@ describe('runFactory — ship pass', () => {
     const keys = h.questions().map((q) => q.key).sort();
     expect(keys).toEqual(['ship:2:conflict', 'ship:4:merge-failed']);
     expect(h.questions().find((q) => q.key === 'ship:2:conflict')).toEqual(expect.objectContaining({ pr: 2, issue: 20 }));
+    expect(notifications(h, 'factory.pr.shipped')).toHaveLength(1);
+    expect(notifications(h, 'factory.pr.shipped')[0].context).toEqual(expect.objectContaining({
+      issueNumber: 10, prNumber: 1, prUrl: 'https://github.com/o/r/pull/1', branch: 'session/issue-1-x',
+    }));
   });
 
   it('only reports what it would merge when merging is disabled', async () => {
@@ -699,6 +928,7 @@ describe('runFactory — ship pass', () => {
     await h.run({ maxTicks: 1 });
     expect(h.actions.merge).not.toHaveBeenCalled();
     expect(h.state().ship.decisions).toEqual([{ pr: 1, action: 'skip', reason: expect.stringContaining('ship.merge disabled') }]);
+    expect(notifications(h, 'factory.pr.shipped')).toEqual([]);
   });
 
   it('survives listShippable throwing and records the error', async () => {
@@ -1225,6 +1455,10 @@ describe('runFactory — termination', () => {
     // Interrupted workers are not failures and raise no questions.
     expect(summary.counts.failed).toBe(0);
     expect(h.questions()).toEqual([]);
+    expect(notifications(h).map((e) => e.type)).toEqual(['factory.stopped']);
+    expect(notifications(h)[0].context).toEqual(expect.objectContaining({
+      reason: 'aborted', metadata: expect.objectContaining({ counts: summary.counts }),
+    }));
     expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
     expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
   });
@@ -1290,7 +1524,7 @@ describe('runFactory — dry run', () => {
 
     expect(snapshot(root)).toEqual(before); // the seeded state.json is read, never rewritten
     expect(existsSync(h.paths.leasesDir)).toBe(false);
-    for (const name of ['spawnDeveloper', 'spawnPm', 'merge', 'applyAnswer', 'preflight', 'sleep']) {
+    for (const name of ['spawnDeveloper', 'spawnPm', 'merge', 'applyAnswer', 'preflight', 'sleep', 'emitEvent']) {
       expect(h.actions[name as keyof MockActions]).not.toHaveBeenCalled();
     }
     expect(summary.status).toBe('dry-run');
@@ -1332,7 +1566,7 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
 
   it('records the answer through feedback ingest and relabels the issue ready', () => {
     mockIngest.mockReturnValue({ status: 'processed' });
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockIngest).toHaveBeenCalledWith(expect.objectContaining({
@@ -1349,11 +1583,24 @@ describe('applyIssueAnswer (default applyAnswer)', () => {
   it('falls back to a marked issue comment when ingest throws', () => {
     mockIngest.mockImplementation(() => { throw new Error('no session'); });
     mockComment.mockReturnValue(true);
-    mockLabel.mockReturnValue(undefined);
+    mockLabel.mockReturnValue(true);
     const out = applyIssueAnswer(config, q);
     expect(out.applied).toBe(true);
     expect(mockComment).toHaveBeenCalledWith('o/r', 5, expect.stringContaining(`<!-- factory:answer=${q.id} -->`));
     expect(mockComment.mock.calls[0][2]).toContain('Use v2');
+  });
+
+  it('does not comment twice when ingest posted the answer but could not relabel', () => {
+    mockIngest.mockImplementation(() => { throw Object.assign(new Error('labels'), { commentPosted: true }); });
+    mockLabel.mockReturnValue(true);
+    expect(applyIssueAnswer(config, q)).toEqual({ applied: true, note: 'answer commented on #5; relabeled ready' });
+    expect(mockComment).not.toHaveBeenCalled();
+  });
+
+  it('says so when the issue could not be relabeled ready', () => {
+    mockIngest.mockReturnValue({ status: 'processed' });
+    mockLabel.mockReturnValue(false);
+    expect(applyIssueAnswer(config, q).note).toContain('could not relabel ready');
   });
 
   it('reports not applied when the fallback comment fails', () => {
@@ -1709,7 +1956,125 @@ describe('runFactory — shipper only ships what this factory finished', () => {
   });
 });
 
+describe('runFactory — lifecycle delivery', () => {
+  it('delivers sequentially, captures the resolved base and event time, and drains the final stop before returning', async () => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 7, 8);
+    h.actions.listShippable.mockReturnValue([shipPr(7, { checks: 'failure' }), shipPr(8, { checks: 'failure' })]);
+    let releaseFirst!: () => void;
+    let startedFirst!: () => void;
+    let releaseStop!: () => void;
+    let startedStop!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstStarted = new Promise<void>((resolve) => { startedFirst = resolve; });
+    const stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+    const stopStarted = new Promise<void>((resolve) => { startedStop = resolve; });
+    const delivered: FactoryEventName[] = [];
+    h.actions.emitEvent.mockImplementation(async (input: EmitFactoryEventInput) => {
+      if (delivered.length === 0) {
+        startedFirst();
+        await firstGate;
+        h.actions.now.mockReturnValue(new Date(T0 + 1000));
+      }
+      if (input.type === 'factory.stopped') {
+        startedStop();
+        await stopGate;
+      }
+      delivered.push(input.type);
+    });
+    let returned = false;
+    const running = h.run({ maxTicks: 1, baseBranch: 'feat/factory-mode' }).then((summary) => {
+      returned = true;
+      return summary;
+    });
+    await firstStarted;
+    expect(h.actions.emitEvent).toHaveBeenCalledTimes(1);
+    expect(returned).toBe(false);
+    releaseFirst();
+    await stopStarted;
+    expect(delivered).toEqual(['factory.question.asked', 'factory.question.asked']);
+    expect(returned).toBe(false);
+    expect(h.state().status).toBe('stopped');
+    releaseStop();
+    const summary = await running;
+    expect(delivered).toEqual(['factory.question.asked', 'factory.question.asked', 'factory.stopped']);
+    expect(notifications(h).every((e) => e.config.baseBranch === 'feat/factory-mode')).toBe(true);
+    expect(notifications(h, 'factory.question.asked').map((e) => e.now)).toEqual([new Date(T0).toISOString(), new Date(T0).toISOString()]);
+    expect(notifications(h).at(-1)?.context).toEqual({
+      reason: 'max-ticks', metadata: { counts: summary.counts, ticks: 1, status: 'drained' },
+    });
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+  });
+
+  it('isolates rejected emissions through the final stop and releases the supervisor lease', async () => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 7, 8);
+    h.actions.listShippable.mockReturnValue([shipPr(7, { checks: 'failure' }), shipPr(8, { checks: 'failure' })]);
+    h.actions.emitEvent.mockRejectedValue(new Error('untrusted-secret'));
+    const summary = await h.run({ maxTicks: 1 });
+    expect(summary.counts.questionsAsked).toBe(2);
+    expect(notifications(h).map((e) => e.type)).toEqual(['factory.question.asked', 'factory.question.asked', 'factory.stopped']);
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(h.state().status).toBe('stopped');
+    expect(JSON.stringify((log.warn as jest.Mock).mock.calls)).not.toContain('untrusted-secret');
+  });
+
+  it('drains questions reaped during error shutdown before propagating the original error', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { enabled: false } });
+    h.actions.pollReady.mockReturnValueOnce([issue(5)]).mockReturnValue([]);
+    h.actions.emitEvent.mockRejectedValueOnce(new Error('delivery failed'));
+    h.onTick(() => {
+      h.devs[0].finish({ exitCode: 1, result: { status: 'waiting', failures: [] } });
+      throw new Error('tick failed');
+    });
+    await expect(h.run()).rejects.toThrow('tick failed');
+    expect(notifications(h).map((e) => e.type)).toEqual(['factory.question.asked', 'factory.stopped']);
+    expect(notifications(h).at(-1)?.context?.reason).toBe('error: tick failed');
+    expect(listLeases(h.paths.leasesDir)).toEqual([]);
+    expect(readLease(h.paths.stateDir, 'factory')).toBeNull();
+    expect(h.state().status).toBe('stopped');
+  });
+
+  it('uses the real emitter to deliver a factory question and stop without a session manifest', async () => {
+    const h = harness({ pm: { enabled: false } });
+    own(h, 7);
+    h.actions.listShippable.mockReturnValue([shipPr(7, { checks: 'failure' })]);
+    h.config.events = { includePromptText: false, redact: [], destinations: {
+      audit: { type: 'log', events: ['*'], format: 'json', required: true, timeout: 1, retries: 0 },
+    } };
+    h.actions.emitEvent.mockImplementation(emitFactoryEvent);
+    await h.run({ maxTicks: 1, baseBranch: 'feat/factory-mode' });
+    const records = readFileSync(join(h.paths.stateDir, 'lifecycle-events.jsonl'), 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(records.map((r) => r.kind)).toEqual(['event', 'delivery', 'event', 'delivery']);
+    expect(records[0].event).toEqual(expect.objectContaining({
+      type: 'factory.question.asked', session: expect.objectContaining({ id: null }),
+      branch: expect.objectContaining({ base: 'feat/factory-mode' }),
+    }));
+    expect(records[2].event.type).toBe('factory.stopped');
+  });
+});
+
 describe('default actions', () => {
+  it.each([false, true])('wires release options and enforces the dry-run boundary (%s)', dryRun => {
+    const h = harness({ ship: { releaseEvery: 5 } });
+    const actions = createDefaultFactoryActions(h.config, { paths: h.paths, baseBranch: 'feat/custom-base', shipMerge: false, dryRun });
+    const due: DueRelease = { status: 'due', baseSha: 'abc', commits: ['feat: x'], lastTag: 'v1.0.0', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' } };
+    const inspect = jest.mocked(inspectFactoryRelease);
+    const create = jest.mocked(createFactoryRelease);
+    inspect.mockReset().mockReturnValue(due);
+    create.mockReset().mockReturnValue({ status: 'created', plan: due.plan, url: 'url' });
+    expect(actions.inspectRelease()).toBe(due);
+    const expected = { projectDir: process.cwd(), repo: 'o/r', baseBranch: 'feat/custom-base', releaseEvery: 5 };
+    expect(inspect).toHaveBeenCalledWith(expected, dryRun);
+    if (dryRun) {
+      expect(() => actions.createRelease(due)).toThrow('dry run');
+      expect(create).not.toHaveBeenCalled();
+    } else {
+      actions.createRelease(due);
+      expect(create).toHaveBeenCalledWith(expected, due);
+    }
+  });
+
   it('wires branch updating through the gh helper using the default merge strategy', () => {
     const mockGh = ghExec as jest.Mock;
     mockGh.mockReturnValueOnce({ exitCode: 0, stdout: '', stderr: '' });
@@ -1972,5 +2337,66 @@ describe('factory QA lifecycle', () => {
     expect(h.actions.cleanupQa).toHaveBeenCalledWith(id);
     expect(h.qas).toHaveLength(0);
     expect(cadence(h).lastQaAt).toBe(new Date(T0).toISOString());
+  });
+});
+
+describe('factory release cadence', () => {
+  const due = { status: 'due', plan: { version: '1.1.0', bump: 'minor', branch: 'chore/release-v1.1.0' }, baseSha: 'abc', lastTag: 'v1.0.0', commits: ['feat: x'] };
+
+  it('opens releases on due ship passes without session PRs, independently of merge', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1, intervalSeconds: 60, merge: false } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    await h.run({ maxTicks: 3 });
+    expect(h.actions.inspectRelease).toHaveBeenCalledTimes(2);
+    expect(h.actions.createRelease).toHaveBeenCalledWith(due);
+    expect(h.actions.merge).not.toHaveBeenCalled();
+    expect(h.state().memory?.owned).toEqual([]);
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.created', url: 'https://github.com/o/r/pull/99' }));
+  });
+
+  it.each(['default', 'disabled', 'flag'])('does not inspect or create releases when %s', async mode => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: mode === 'default' ? 0 : 1, enabled: mode !== 'disabled' } });
+    await h.run({ once: true, ...(mode === 'flag' ? { ship: false } : {}) });
+    expect(h.actions.inspectRelease).not.toHaveBeenCalled();
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+  });
+
+  it('inspects after session merges, preserving the existing ownership gate', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    own(h, 1);
+    h.actions.listShippable.mockReturnValue([shipPr(1), shipPr(99, { headRefName: 'chore/release-v1.1.0' })]);
+    h.actions.inspectRelease.mockImplementation(() => {
+      expect(h.actions.merge).toHaveBeenCalledTimes(1);
+      return due;
+    });
+    await h.run({ once: true, shipMerge: true });
+    expect(h.actions.createRelease).toHaveBeenCalledWith(due);
+    expect(h.state().ship.decisions.find(d => d.pr === 99)?.action).toBe('skip');
+  });
+
+  it('reports the dry-run proposal and never calls creation', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    const summary = await h.run({ dryRun: true });
+    expect(summary.dryRun?.release).toEqual(due);
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+    expect(existsSync(h.paths.stateDir)).toBe(false);
+  });
+
+  it.each(['inspectRelease', 'createRelease'] as const)('records %s failures and retries on the next ship pass', async action => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1, intervalSeconds: 30 } });
+    h.actions.inspectRelease.mockReturnValue(due);
+    h.actions[action].mockImplementationOnce(() => { throw new Error('network unavailable'); });
+    await h.run({ untilIdle: true });
+    expect(h.actions.inspectRelease).toHaveBeenCalledTimes(2);
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.error', error: 'network unavailable' }));
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.created' }));
+  });
+
+  it('records duplicate or cadence skips without creating a PR', async () => {
+    const h = harness({ pm: { enabled: false }, ship: { releaseEvery: 1 } });
+    await h.run({ once: true });
+    expect(h.actions.createRelease).not.toHaveBeenCalled();
+    expect(h.state().recent).toContainEqual(expect.objectContaining({ type: 'release.skipped', reason: 'not due' }));
   });
 });

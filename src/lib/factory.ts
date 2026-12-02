@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  DEFAULT_DAEMON_CONFIG,
   getFactoryConfig,
   resolveFactoryPaths,
   type Config,
@@ -27,6 +28,7 @@ import {
   type FactoryPaths,
   FACTORY_MAX_DEVELOPERS,
 } from './config.js';
+import { assertNoLiveDaemon } from './daemon.js';
 import { appendTaggedIdea, ensureInboxFile, nextPendingIdeas, readInbox, recoverTakenIdeas, updateIdea, type InboxIdea } from './factory-inbox.js';
 import { planDispatch, extractTouches, type DispatchCandidate, type DispatchPlan, type DispatchSkip } from './factory-planner.js';
 import {
@@ -54,7 +56,9 @@ import {
   type WorkerHandle,
 } from './factory-workers.js';
 import { cleanupQaWorktree, formatQaBugIdea, isQaResult, qaFailureFingerprint, qaWorktreePath, readQaState, shouldRunQa } from './factory-qa.js';
+import { createFactoryRelease, inspectFactoryRelease, type DueRelease, type ReleaseInspection, type ReleaseOutcome } from './factory-release.js';
 import { parseSubIssues } from './epics.js';
+import { emitFactoryEvent, type EmitFactoryEventInput, type FactoryEventName, type LifecycleEventContext } from './events.js';
 import { ingestFeedback } from './feedback.js';
 import { closeIssue, commentIssue, getIssueWithComments, labelIssue, pollIssues, type Issue } from './github.js';
 import { acquireLease, defaultPidAlive, isLeaseStale, listLeases, readLease, refreshLease, releaseLease, type LeaseHandle } from './lease.js';
@@ -83,6 +87,8 @@ export type FactoryRunOptions = {
   signal?: AbortSignal;
   /** Install SIGINT/SIGTERM handlers (default true). */
   handleSignals?: boolean;
+  /** Startup lock liveness probe; defaults to checking local processes. */
+  isPidAlive?: (pid: number) => boolean;
 };
 
 export type DeveloperSpawnRequest = { issue: number; title: string; baseBranch: string; verbose?: boolean };
@@ -102,6 +108,8 @@ export type FactoryActions = {
   killQaProcess(pid: number, signal: NodeJS.Signals): void;
   cleanupQa(workerId: string): string[];
   listShippable(): ShipPr[];
+  inspectRelease(): ReleaseInspection;
+  createRelease(due: DueRelease): ReleaseOutcome;
   updateBranch(pr: ShipPr): ReturnType<typeof updateShippablePrBranch>;
   merge(pr: ShipPr, admin: boolean): { merged: boolean; error?: string };
   /** Issue questions: comment the answer on the issue, then relabel it ready. */
@@ -113,6 +121,8 @@ export type FactoryActions = {
   defaultBranch(): string | null;
   /** Close an issue as completed (after its session PR merged into a non-default base). */
   closeIssue(n: number): boolean;
+  /** Deliver a queued lifecycle notification without blocking synchronous state transitions. */
+  emitEvent(input: EmitFactoryEventInput): Promise<unknown>;
 };
 
 export type FactoryCounts = {
@@ -176,6 +186,8 @@ export type FactoryDryRunPlan = {
   queued: Array<{ issue: number; title: string }>;
   ship: Array<{ pr: number; action: ShipDecision['action']; reason: string }>;
   shipError?: string;
+  release?: ReleaseInspection;
+  releaseError?: string;
 };
 
 export type FactorySummary = {
@@ -281,15 +293,23 @@ export function applyIssueAnswer(config: Config, q: FactoryQuestion): { applied:
     }
     note = `answer recorded on #${q.issue} via feedback ingest`;
   } catch (err) {
-    log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
-    const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
-    if (!commentIssue(config.repo, q.issue, body)) {
-      return { applied: false, note: `could not comment on #${q.issue}` };
+    if ((err as { commentPosted?: boolean }).commentPosted) {
+      note = `answer commented on #${q.issue}`;
+    } else {
+      log.debug(`Factory: feedback ingest for ${q.id} failed (${err instanceof Error ? err.message : String(err)}); commenting directly`);
+      const body = `**Answer from the factory questions file (${q.id}):**\n\n${q.answer}\n\n<!-- factory:answer=${q.id} -->`;
+      if (!commentIssue(config.repo, q.issue, body)) {
+        return { applied: false, note: `could not comment on #${q.issue}` };
+      }
+      note = `answer commented on #${q.issue}`;
     }
-    note = `answer commented on #${q.issue}`;
   }
-  labelIssue(config.repo, q.issue, ready, NEEDS_HUMAN_LABEL);
-  labelIssue(config.repo, q.issue, ready, FAILED_LABEL);
+  // Either call adds `ready`; one may fail just because the repo lacks the label it removes.
+  const cleared = [NEEDS_HUMAN_LABEL, FAILED_LABEL].map((label) => labelIssue(config.repo, q.issue!, ready, label));
+  if (!cleared.some(Boolean)) {
+    log.warn(`Factory: answer ${q.id} is recorded but #${q.issue} could not be labeled ${ready}; add the label by hand`);
+    return { applied: true, note: `${note}; could not relabel ${ready}` };
+  }
   return { applied: true, note: `${note}; relabeled ${ready}` };
 }
 
@@ -302,6 +322,7 @@ export function createDefaultFactoryActions(
   ctx: { paths: FactoryPaths; baseBranch: string; shipMerge: boolean; dryRun: boolean },
 ): FactoryActions {
   const factory = getFactoryConfig(config);
+  const releaseOptions = { projectDir: process.cwd(), repo: config.repo, baseBranch: ctx.baseBranch, releaseEvery: factory.ship.releaseEvery };
   return {
     now: () => new Date(),
     sleep: abortableSleep,
@@ -331,6 +352,11 @@ export function createDefaultFactoryActions(
     listShippable: () => listShippablePrs(config.repo, ctx.baseBranch, factory.ship.headPrefixes, {
       requiredChecks: factory.ship.adminMerge,
     }),
+    inspectRelease: () => inspectFactoryRelease(releaseOptions, ctx.dryRun),
+    createRelease: (due) => {
+      if (ctx.dryRun) throw new Error('Cannot create a release during a dry run');
+      return createFactoryRelease(releaseOptions, due);
+    },
     merge: (pr, admin) => mergeShippablePr(config.repo, pr, shipPolicyFor(factory, ctx.shipMerge), admin),
     updateBranch: (pr) => updateShippablePrBranch(config.repo, pr),
     applyAnswer: (q) => applyIssueAnswer(config, q),
@@ -347,8 +373,8 @@ export function createDefaultFactoryActions(
       return result.passed;
     },
     prepare: async () => {
-      const { prepareCoordinatorCheckout } = await import('../commands/run.js');
-      await prepareCoordinatorCheckout(config);
+      const { warnIfProjectContextStale } = await import('../commands/run.js');
+      warnIfProjectContextStale(config);
     },
     defaultBranch: (() => {
       let cached: string | null | undefined;
@@ -360,10 +386,8 @@ export function createDefaultFactoryActions(
         return name || null;
       };
     })(),
-    closeIssue: (n) => {
-      closeIssue(config.repo, n, 'completed');
-      return true;
-    },
+    closeIssue: (n) => closeIssue(config.repo, n, 'completed'),
+    emitEvent: emitFactoryEvent,
   };
 }
 
@@ -746,6 +770,10 @@ async function dryRunFactory(config: Config, run: ResolvedFactoryRun, actions: F
     } catch (err) {
       plan.shipError = errorMessage(err);
     }
+    if (run.factory.ship.releaseEvery > 0) {
+      try { plan.release = actions.inspectRelease(); }
+      catch (err) { plan.releaseError = errorMessage(err); }
+    }
   }
 
   log.dry(`Factory dry run — base ${run.baseBranch}, ${run.developers} developer slot(s)${run.epics.length ? `, epics ${run.epics.map((e) => `#${e}`).join(', ')}` : ''}`);
@@ -767,6 +795,10 @@ async function dryRunFactory(config: Config, run: ResolvedFactoryRun, actions: F
   else if (plan.shipError) log.dry(`Shipper: could not list PRs (${plan.shipError})`);
   else if (plan.ship.length === 0) log.dry('Shipper: no open session PRs');
   for (const s of plan.ship) log.dry(`Ship PR #${s.pr}: ${s.action} — ${s.reason}`);
+
+  if (plan.release?.status === 'due') log.dry(`Would open release PR ${plan.release.plan.branch} into ${run.baseBranch} (local origin snapshot; no fetch)`);
+  else if (plan.release) log.dry(`Release: ${plan.release.reason}`);
+  if (plan.releaseError) log.dry(`Release: could not inspect (${plan.releaseError})`);
 
   return { status: 'dry-run', reason: 'dry run', ticks: 0, counts: emptyCounts(), dryRun: plan };
 }
@@ -807,6 +839,7 @@ async function superviseFactory(
   const { paths, factory } = run;
   mkdirSync(paths.stateDir, { recursive: true });
   const startNow = actions.now();
+  const isPidAlive = options.isPidAlive ?? defaultPidAlive;
   const supervisorLease = acquireLease(paths.stateDir, SUPERVISOR_LEASE_KEY, {
     owner: 'factory-supervisor',
     ttlSeconds: SUPERVISOR_LEASE_TTL_SECONDS,
@@ -814,11 +847,24 @@ async function superviseFactory(
     // while this one is alive; the TTL still frees it on other hosts.
     aliveOverridesTtl: true,
     now: startNow,
+    isPidAlive,
     meta: { baseBranch: run.baseBranch },
   });
   if (!supervisorLease) {
     const held = readLease(paths.stateDir, SUPERVISOR_LEASE_KEY);
     throw new Error(`factory already running (pid ${held?.pid ?? 'unknown'}${held?.hostname ? ` on ${held.hostname}` : ''})`);
+  }
+
+  // Publish our lease before checking the daemon, including overlapping starts.
+  try {
+    assertNoLiveDaemon({
+      ...DEFAULT_DAEMON_CONFIG,
+      ...config.daemon,
+      lock: { ...DEFAULT_DAEMON_CONFIG.lock, ...config.daemon?.lock },
+    }, { now: startNow, isPidAlive });
+  } catch (err) {
+    releaseLease(supervisorLease);
+    throw err;
   }
 
   const counts = emptyCounts();
@@ -856,6 +902,30 @@ async function superviseFactory(
   const workerTimeoutMs = factory.workerTimeoutMinutes * 60_000;
   const pmTimeoutMs = (factory.pm.timeoutSeconds * 2 + 300) * 1000;
   const staggerMs = factory.spawnStaggerSeconds * 1000;
+  const notifications: EmitFactoryEventInput[] = [];
+  const eventConfig = { ...config, baseBranch: run.baseBranch };
+
+  const notify = (type: FactoryEventName, context: LifecycleEventContext): void => {
+    notifications.push({
+      config: eventConfig,
+      type,
+      stateDir: paths.stateDir,
+      context: structuredClone(context),
+      now: actions.now().toISOString(),
+    });
+  };
+
+  const deliverNotifications = async (): Promise<void> => {
+    for (const notification of notifications.splice(0)) {
+      try {
+        await actions.emitEvent(notification);
+      } catch {
+        // The default emitter logs redacted diagnostics. An injected emitter
+        // can still reject; do not echo its potentially sensitive error here.
+        log.warn(`Factory: could not deliver ${notification.type}; continuing`);
+      }
+    }
+  };
 
   const record = (type: string, data: Record<string, unknown> = {}): void => {
     const event: FactoryEvent = { at: actions.now().toISOString(), type, ...data };
@@ -874,6 +944,21 @@ async function superviseFactory(
       if (created) {
         counts.questionsAsked += 1;
         record('question.asked', { id: question.id, key: question.key, role: question.role });
+        notify('factory.question.asked', {
+          issueNumber: question.issue,
+          prNumber: question.pr,
+          prUrl: question.pr ? `https://github.com/${config.repo}/pull/${question.pr}` : undefined,
+          question: question.question,
+          resumeInstructions: `Answer under **Answer:** in ${paths.questionsPath}, or run alpha-loop factory answer ${question.id} "<text>".`,
+          metadata: {
+            questionId: question.id,
+            questionKey: question.key,
+            role: question.role,
+            ideaId: question.idea,
+            questionsPath: paths.questionsPath,
+            context: question.context,
+          },
+        });
         log.warn(`Factory question ${question.id}: ${question.question.split('\n')[0]}`);
       }
       return question;
@@ -1021,7 +1106,7 @@ async function superviseFactory(
     lastWorkerFinishedMs = actions.now().getTime();
     const outcome = classifyDeveloperExit(w, factory.workerTimeoutMinutes);
     const n = w.issue;
-    if (interrupted && outcome.status !== 'success') {
+    if (interrupted && !w.timedOut && outcome.status !== 'success') {
       record('worker.stopped', { workerId: w.handle.id, issue: n, exitCode: w.exit?.exitCode ?? null });
       return;
     }
@@ -1054,6 +1139,13 @@ async function superviseFactory(
       counts.failed += 1;
       failedThisRun.add(n);
       record('worker.failed', { workerId: w.handle.id, issue: n, messages: outcome.messages, exitCode: w.exit?.exitCode ?? null });
+      notify('factory.worker.failed', {
+        issueNumber: n,
+        issueTitle: w.title,
+        prUrl: outcome.prUrl,
+        error: outcome.messages.join('\n') || 'worker failed',
+        metadata: { role: 'developer', workerId: w.handle.id, logPath: w.handle.logPath, exitCode: w.exit?.exitCode ?? null, timedOut: w.timedOut },
+      });
       log.warn(`Factory: #${n} failed — ${outcome.messages[0] ?? 'unknown error'}`);
       ask({
         role: 'developer',
@@ -1121,6 +1213,16 @@ async function superviseFactory(
       ? res.createdIssues.filter((n): n is number => Number.isInteger(n) && n > 0)
       : [];
     const created = [...new Set([...fromResult, ...(progress?.createdIssues ?? [])])];
+    if (mode !== 'shutdown' || timedOut || created.length > 0 || progress?.phase === 'applying') {
+      notify('factory.worker.failed', {
+        error,
+        metadata: {
+          role: 'pm', workerId: handle.id, ideaId: idea.id, logPath: handle.logPath,
+          exitCode: exit.exitCode, timedOut, createdIssues: created,
+          attempt: (Number(idea.meta.attempts) || 0) + 1,
+        },
+      });
+    }
     if (created.length > 0) {
       // Never re-run blindly: that would create the same issues again.
       const list = created.map((n) => `#${n}`).join(', ');
@@ -1151,7 +1253,7 @@ async function superviseFactory(
       return;
     }
 
-    if (mode === 'shutdown') {
+    if (mode === 'shutdown' && !timedOut) {
       // Stopped by us before any GitHub write: back to the queue, not a failed attempt.
       setIdea(idea.id, { status: 'pending', meta }, line);
       record('worker.stopped', { workerId: handle.id, idea: idea.id });
@@ -1695,6 +1797,13 @@ async function superviseFactory(
           qaMemory.mergesSinceLastQa += 1;
           decisions.push({ pr: pr.number, action: 'merge', reason: decision.reason });
           record('ship.merged', { pr: pr.number, admin: decision.admin, issue });
+          notify('factory.pr.shipped', {
+            issueNumber: issue,
+            prNumber: pr.number,
+            prUrl: pr.url,
+            branch: pr.headRefName,
+            metadata: { role: 'shipper', issues, admin: decision.admin },
+          });
           log.success(`Factory ship: merged PR #${pr.number}${decision.admin ? ' (admin)' : ''}`);
           afterMerge(pr, issues);
         } else {
@@ -1732,6 +1841,19 @@ async function superviseFactory(
     pendingChecks = pending;
     shipState = { lastRunAt, decisions };
     record('ship.pass', { prs: prs.length, merged: decisions.filter((d) => d.action === 'merge').length });
+    if (factory.ship.releaseEvery > 0 && !stopRequested && refreshSupervisor()) {
+      try {
+        const inspection = actions.inspectRelease();
+        const outcome = inspection.status === 'due' ? actions.createRelease(inspection) : inspection;
+        record(`release.${outcome.status}`, outcome);
+        if (outcome.status === 'created') log.success(`Factory release: opened ${outcome.plan.branch} — ${outcome.url}`);
+      } catch (err) {
+        const error = errorMessage(err);
+        record('release.error', { error });
+        log.warn(`Factory release: ${error}; retrying on the next ship pass`);
+        pendingChecks = true; // Keep --until-idle alive for retry under its existing cap.
+      }
+    }
   };
 
   const refreshDevLeases = (): void => {
@@ -1909,6 +2031,7 @@ async function superviseFactory(
         }
       }
       writeState();
+      await deliverNotifications();
 
       if (stopRequested) break;
       if (status === 'draining' && workerCount() === 0) {
@@ -1937,9 +2060,20 @@ async function superviseFactory(
         process.removeListener('SIGTERM', onSignal);
       }
       options.signal?.removeEventListener('abort', onAbort);
-      record('factory.stopped', { reason: stopReason || 'stopped', counts: { ...counts } });
-      writeState();
-      releaseLease(supervisorLease);
+      try {
+        notify('factory.stopped', {
+          reason: stopReason || 'stopped',
+          metadata: { counts: { ...counts }, ticks: tick, status: finalStatus },
+        });
+        record('factory.stopped', { reason: stopReason || 'stopped', counts: { ...counts } });
+        writeState();
+      } finally {
+        try {
+          await deliverNotifications();
+        } finally {
+          releaseLease(supervisorLease);
+        }
+      }
     }
   }
 

@@ -88,6 +88,7 @@ function fakeGitHub(startAt = 500) {
     listLabels: jest.fn(() => ['enhancement', 'bug', 'ready', 'P1']),
     labelIssue: jest.fn((_repo: string, n: number, add: string) => {
       labels.set(n, [...(labels.get(n) ?? []), add]);
+      return true;
     }),
   };
   return { fakes, bodies, labels };
