@@ -4,7 +4,7 @@ import {
   setIssueMilestone, listOpenIssues, addIssueToProject,
   getIssueBody, updateEpicIssueBody, commentChildEpicBacklink,
   listRoadmapEpics, listEpics, getEpicSubIssues, updateProjectStatus,
-  getMergedPRForIssue,
+  getMergedPRForIssue, getMergedPRMetadata, resolveCommitSha,
 } from '../../src/lib/github';
 
 jest.mock('../../src/lib/shell', () => ({
@@ -962,19 +962,49 @@ describe('epic issue helpers', () => {
 });
 
 describe('closeIssue', () => {
-  test('closes issue without reason', () => {
-    closeIssue('owner/repo', 42);
+  beforeEach(() => {
+    mockExec.mockImplementation((cmd: string) => {
+      if (cmd.includes('gh issue view')) {
+        return { stdout: 'CLOSED\n', stderr: '', exitCode: 0 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+  });
 
+  test('closes issue without reason', () => {
+    const closed = closeIssue('owner/repo', 42);
+
+    expect(closed).toBe(true);
     expect(mockExec).toHaveBeenCalledWith(
       'gh issue close 42 --repo "owner/repo"',
     );
+    expect(mockExec).toHaveBeenCalledWith(
+      'gh issue view 42 --repo "owner/repo" --json state --jq .state',
+    );
   });
 
-  test('closes issue with reason', () => {
+  test('closes issue with the completed CLI reason', () => {
+    closeIssue('owner/repo', 42, 'completed');
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'gh issue close 42 --repo "owner/repo" --reason "completed"',
+    );
+  });
+
+  test('maps the not_planned API reason to the not planned CLI reason', () => {
     closeIssue('owner/repo', 42, 'not_planned');
 
     expect(mockExec).toHaveBeenCalledWith(
-      expect.stringContaining('--reason "not_planned"'),
+      'gh issue close 42 --repo "owner/repo" --reason "not planned"',
+    );
+    expect(mockExec).not.toHaveBeenCalledWith(expect.stringContaining('not_planned'));
+  });
+
+  test('closes a duplicate with its canonical issue number', () => {
+    closeIssue('owner/repo', 42, 'duplicate', 17);
+
+    expect(mockExec).toHaveBeenCalledWith(
+      'gh issue close 42 --repo "owner/repo" --reason "duplicate" --duplicate-of 17',
     );
   });
 
@@ -982,8 +1012,35 @@ describe('closeIssue', () => {
     mockExec.mockReturnValue({ stdout: '', stderr: 'error', exitCode: 1 });
 
     const { log: mockLog } = require('../../src/lib/logger');
-    closeIssue('owner/repo', 42);
+    const closed = closeIssue('owner/repo', 42);
+
+    expect(closed).toBe(false);
     expect(mockLog.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to close issue'));
+    expect(mockExec).toHaveBeenCalledTimes(1);
+  });
+
+  test('returns false when the close command succeeds but the issue remains open', () => {
+    mockExec
+      .mockReturnValueOnce({ stdout: '', stderr: '', exitCode: 0 })
+      .mockReturnValueOnce({ stdout: 'OPEN\n', stderr: '', exitCode: 0 });
+
+    const { log: mockLog } = require('../../src/lib/logger');
+    const closed = closeIssue('owner/repo', 42);
+
+    expect(closed).toBe(false);
+    expect(mockLog.warn).toHaveBeenCalledWith(expect.stringContaining('remains OPEN'));
+  });
+
+  test('returns false when the post-close state cannot be verified', () => {
+    mockExec
+      .mockReturnValueOnce({ stdout: '', stderr: '', exitCode: 0 })
+      .mockReturnValueOnce({ stdout: '', stderr: 'network error', exitCode: 1 });
+
+    const { log: mockLog } = require('../../src/lib/logger');
+    const closed = closeIssue('owner/repo', 42);
+
+    expect(closed).toBe(false);
+    expect(mockLog.warn).toHaveBeenCalledWith(expect.stringContaining('Failed to verify issue #42'));
   });
 });
 
@@ -1241,5 +1298,60 @@ describe('getMergedPRForIssue', () => {
 
     expect(getMergedPRForIssue('owner/repo', 7)).toBe('https://github.com/owner/repo/pull/13');
     expect(mockExec).toHaveBeenLastCalledWith(expect.stringContaining('--limit 100'));
+  });
+});
+
+describe('epic verification git metadata', () => {
+  test('resolves a branch name to an immutable commit SHA', () => {
+    const sha = '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2';
+    mockExec.mockReturnValue({ stdout: `${sha}\n`, stderr: '', exitCode: 0 });
+
+    expect(resolveCommitSha('owner/repo', 'session/epic-397')).toBe(sha);
+    expect(mockExec).toHaveBeenCalledWith(
+      expect.stringContaining('repos/owner/repo/commits/session%2Fepic-397'),
+    );
+  });
+
+  test.each([
+    [{ stdout: '', stderr: 'not found', exitCode: 1 }],
+    [{ stdout: 'not-a-sha', stderr: '', exitCode: 0 }],
+  ])('returns null when a verification ref cannot be resolved', (response) => {
+    mockExec.mockReturnValue(response);
+
+    expect(resolveCommitSha('owner/repo', 'missing-branch')).toBeNull();
+  });
+
+  test('returns the resulting merge commit for a squash-merged PR', () => {
+    const squashSha = '34670c1f3ac86c916a0f4f5d4dc6f7150d15b5c2';
+    mockExec.mockReturnValue({
+      stdout: JSON.stringify({
+        url: 'https://github.com/owner/repo/pull/201',
+        mergedAt: '2026-08-12T12:00:00Z',
+        mergeCommit: { oid: squashSha },
+      }),
+      stderr: '',
+      exitCode: 0,
+    });
+
+    expect(getMergedPRMetadata('owner/repo', 'https://github.com/owner/repo/pull/201')).toEqual({
+      url: 'https://github.com/owner/repo/pull/201',
+      mergedAt: '2026-08-12T12:00:00Z',
+      mergeCommitSha: squashSha,
+    });
+    expect(mockExec).toHaveBeenCalledWith(expect.stringContaining('--json url,mergedAt,mergeCommit'));
+  });
+
+  test('returns null when a merged PR has no resolvable resulting commit', () => {
+    mockExec.mockReturnValue({
+      stdout: JSON.stringify({
+        url: 'https://github.com/owner/repo/pull/201',
+        mergedAt: '2026-08-12T12:00:00Z',
+        mergeCommit: null,
+      }),
+      stderr: '',
+      exitCode: 0,
+    });
+
+    expect(getMergedPRMetadata('owner/repo', 'https://github.com/owner/repo/pull/201')).toBeNull();
   });
 });

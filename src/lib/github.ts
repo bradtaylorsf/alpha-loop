@@ -35,6 +35,53 @@ export type Issue = {
   stateReason?: string | null;
 };
 
+export type MergedPullRequestMetadata = {
+  url: string;
+  /** GitHub's resulting commit on the base branch, including squash merges. */
+  mergeCommitSha: string;
+  mergedAt: string;
+};
+
+const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/i;
+
+/** Resolve a GitHub branch, tag, or SHA to the immutable commit it names. */
+export function resolveCommitSha(repo: string, ref: string): string | null {
+  const endpoint = `repos/${repo}/commits/${encodeURIComponent(ref)}`;
+  const result = ghExec(`gh api ${JSON.stringify(endpoint)} --jq .sha`);
+  if (result.exitCode !== 0) return null;
+  const sha = result.stdout.trim();
+  return FULL_COMMIT_SHA.test(sha) ? sha.toLowerCase() : null;
+}
+
+/**
+ * Fetch the commit GitHub placed on the PR's base branch. For squash merges,
+ * `mergeCommit.oid` is the squash commit rather than the deleted head branch.
+ */
+export function getMergedPRMetadata(repo: string, prUrl: string): MergedPullRequestMetadata | null {
+  const match = prUrl.match(/\/pull\/(\d+)(?:\D|$)/);
+  if (!match) return null;
+  const result = ghExec(
+    `gh pr view ${Number(match[1])} --repo "${repo}" --json url,mergedAt,mergeCommit`,
+  );
+  if (result.exitCode !== 0) return null;
+  try {
+    const parsed = JSON.parse(result.stdout) as {
+      url?: string;
+      mergedAt?: string | null;
+      mergeCommit?: { oid?: string | null } | null;
+    };
+    const mergeCommitSha = parsed.mergeCommit?.oid?.trim() ?? '';
+    if (!FULL_COMMIT_SHA.test(mergeCommitSha)) return null;
+    return {
+      url: parsed.url || prUrl,
+      mergeCommitSha: mergeCommitSha.toLowerCase(),
+      mergedAt: parsed.mergedAt ?? '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type RoadmapEpicChildContext = {
   issueNum: number;
   title: string;
@@ -687,18 +734,47 @@ export function updateIssue(repo: string, issueNum: number, updates: { title?: s
   }
 }
 
+const CLI_REASON = {
+  completed: 'completed',
+  not_planned: 'not planned',
+  duplicate: 'duplicate',
+} as const;
+
 /**
  * Close an issue with an optional reason.
  */
-export function closeIssue(repo: string, issueNum: number, reason?: 'completed' | 'not_planned'): void {
-  const reasonFlag = reason ? ` --reason "${reason}"` : '';
+export function closeIssue(
+  repo: string,
+  issueNum: number,
+  reason?: keyof typeof CLI_REASON,
+  duplicateOf?: number,
+): boolean {
+  const reasonFlag = reason ? ` --reason "${CLI_REASON[reason]}"` : '';
+  const duplicateFlag = duplicateOf != null ? ` --duplicate-of ${duplicateOf}` : '';
   const result = ghExec(
-    `gh issue close ${issueNum} --repo "${repo}"${reasonFlag}`,
+    `gh issue close ${issueNum} --repo "${repo}"${reasonFlag}${duplicateFlag}`,
     undefined, true,
   );
   if (result.exitCode !== 0) {
     log.warn(`Failed to close issue #${issueNum}: ${result.stderr}`);
+    return false;
   }
+
+  const stateResult = ghExec(
+    `gh issue view ${issueNum} --repo "${repo}" --json state --jq .state`,
+  );
+  if (stateResult.exitCode !== 0) {
+    log.warn(`Failed to verify issue #${issueNum} state after close: ${stateResult.stderr}`);
+    return false;
+  }
+
+  const state = stateResult.stdout.trim().toUpperCase();
+  if (state !== 'CLOSED') {
+    log.warn(`Issue #${issueNum} remains ${state || 'in an unknown state'} after close command`);
+    return false;
+  }
+
+  return true;
 }
 
 /**
